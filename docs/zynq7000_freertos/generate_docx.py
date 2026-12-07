@@ -637,7 +637,7 @@ def set_page(doc):
         footer.is_linked_to_previous = False
         p = footer.paragraphs[0]
         p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        run = p.add_run("Zynq-7000 双核 FreeRTOS 任务亲和详细设计  ·  v1.1")
+        run = p.add_run("Zynq-7000 双核 FreeRTOS 任务亲和详细设计  ·  v1.2")
         set_run_font(run, size=8, color=(120, 130, 140))
 
 
@@ -659,11 +659,11 @@ def build_docx(figures: dict[str, Path]) -> Path:
     set_run_font(r, size=12, color=(31, 111, 139))
 
     meta = [
-        ("文档版本", "1.1（Word 版，含示意图）"),
+        ("文档版本", "1.2（Word 版，含示意图 + 参考文献）"),
         ("目标平台", "Xilinx/AMD Zynq-7000（双核 Cortex-A9）"),
         ("RTOS", "FreeRTOS（Kernel + 可选 SMP / OpenAMP）"),
         ("文档类型", "详细设计（HLD + LLD）"),
-        ("状态", "设计基线"),
+        ("状态", "设计基线；硬件事实已抽查；板级参数 TBD"),
         ("日期", "2026-12-07（Asia/Shanghai）"),
     ]
     doc.add_paragraph()
@@ -842,7 +842,8 @@ def build_docx(figures: dict[str, Path]) -> Path:
     add_picture(doc, figures["mem"], caption="图 4  推荐内存布局")
     add_para(
         doc,
-        "实际地址必须与 FSBL、链接脚本、MMU 表、Vivado Address Editor 一致。共享区默认 Non-cacheable；大数据走 DMA/PL。",
+        "重要：文中内存基址与大小仅为 TBD/板级配置模板，不是具体开发板实测映射。落地前必须按 DDR、FSBL、链接脚本、MMU、Vivado Address Editor 重填。"
+        "非 TBD：CPU1 唤醒须向 0xFFFFFFF0 写入口再 SEV（UG585）。共享区默认 Non-cacheable；大数据走 DMA/PL。",
     )
     add_heading(doc, "5.1 共享内存布局要点", 2)
     add_bullets(
@@ -987,7 +988,7 @@ def build_docx(figures: dict[str, Path]) -> Path:
         ],
     )
 
-    add_heading(doc, "附录  评审检查清单", 1)
+    add_heading(doc, "附录 C  评审检查清单", 1)
     add_bullets(
         doc,
         [
@@ -999,10 +1000,91 @@ def build_docx(figures: dict[str, Path]) -> Path:
             "CPU1 启动地址与入口一致",
             "栈溢出钩子与 malloc 失败钩子已启用",
             "双核心跳与超时复位策略已定义",
+            "内存表示例已替换为板级最终地址",
+            "附录 D 未核对/待板级项已关闭或有豁免",
         ],
     )
 
-    add_para(doc, "修订记录：v1.0  Markdown 初版；v1.1  Word 版并增强架构/流程/内存/IPC/中断示意图。", size=9, color=(91, 107, 124))
+    add_heading(doc, "附录 D  准确性说明与参考文献", 1)
+    add_heading(doc, "D.1 文档定位", 2)
+    add_para(
+        doc,
+        "本文为设计基线：初版未对每句做官方签核；v1.2 起对关键硬件/启动事实对照 AMD/Xilinx 与 FreeRTOS 公开资料抽查。"
+        "任务划分、示例地址、延迟指标等仍为工程模板/TBD。",
+    )
+    add_table(
+        doc,
+        ["标签", "含义"],
+        [
+            ["已核对", "与权威资料一致，可作为设计前提"],
+            ["工程建议", "常见做法或本文推荐，非唯一标准"],
+            ["TBD / 板级", "示例或目标值，须按板卡与实测改写"],
+            ["待端口确认", "依赖具体 FreeRTOS/BSP，不能默认开箱即用"],
+        ],
+        col_widths=[3.5, 12.5],
+    )
+
+    add_heading(doc, "D.2 已核对项", 2)
+    add_table(
+        doc,
+        ["主题", "结论", "依据"],
+        [
+            ["私有 L1 / 共享 L2(PL310≈512KB) / SCU", "正确", "UG585"],
+            ["CPU1：写 0xFFFFFFF0 后 SEV；保留 0xFFFFFE00–0xFFFFFFF0", "正确", "UG585 Starting Code on CPU 1"],
+            ["GIC 可按 CPU target 路由到 CPU0/CPU1/双核", "正确", "UG585 ICDIPTR"],
+            ["AMP 双镜像为官方推荐路径之一", "正确（示例多为 bare-metal）", "XAPP1079 / XAPP1078"],
+            ["FreeRTOS SMP 亲和 API 存在", "API 真实", "FreeRTOS SMP.md / Kernel"],
+        ],
+        col_widths=[6.5, 5.0, 4.5],
+    )
+
+    add_heading(doc, "D.3 工程建议 / TBD / 待确认（摘要）", 2)
+    add_bullets(
+        doc,
+        [
+            "工程建议：量产优先 AMP；IPC 默认 Non-cacheable+SGI；管理@CPU0、硬实时@CPU1",
+            "TBD：DDR/IPC 基址与大小、任务表、SGI 号、tick/堆、延迟“数十 µs”须实测",
+            "待确认：Zynq-7000 上 FreeRTOS SMP 端口成熟度；双 FreeRTOS AMP 需自研/OpenAMP；CPU1 再拉起参考 AR#53828",
+        ],
+    )
+
+    add_heading(doc, "D.4 参考文献", 2)
+    add_table(
+        doc,
+        ["编号", "文献", "用途"],
+        [
+            ["[1]", "UG585 Zynq-7000 SoC TRM", "Cache/SCU/L2/GIC/启动"],
+            ["[2]", "UG585 Starting Code on CPU 1", "0xFFFFFFF0 + SEV"],
+            ["[3]", "XAPP1079 Simple AMP bare-metal", "双核 AMP 实践"],
+            ["[4]", "XAPP1078 Linux + bare-metal AMP", "异构 AMP / FSBL"],
+            ["[5]", "Xilinx AR#53828", "CPU1 复位再拉起"],
+            ["[6]", "FreeRTOS SMP.md", "亲和 API 与配置"],
+            ["[7]", "FreeRTOS-Kernel FreeRTOSConfig 模板", "SMP 宏"],
+            ["[8]", "OpenAMP / libmetal", "可选 RPMsg"],
+            ["[9]", "Arm Cortex-A9 MPCore / GIC", "一致性与 SGI 背景"],
+            ["[10]", "板级 FSBL / lscript / Vivado / BSP", "最终地址权威来源"],
+        ],
+        col_widths=[1.8, 7.2, 7.0],
+    )
+    add_para(
+        doc,
+        "UG585：https://docs.amd.com/r/en-US/ug585-zynq-7000-SoC-TRM ；"
+        "Starting Code on CPU 1：https://docs.amd.com/r/en-US/ug585-zynq-7000-SoC-TRM/Starting-Code-on-CPU-1",
+        size=9,
+        color=(91, 107, 124),
+    )
+    add_para(
+        doc,
+        "争议时以 UG585 与板级链接/FSBL 为准，不以本文示例地址为准。",
+        bold=True,
+    )
+
+    add_para(
+        doc,
+        "修订记录：v1.0 Markdown 初版；v1.1 Word+示意图；v1.2 附录 D 准确性说明与参考文献，内存表示例标 TBD。",
+        size=9,
+        color=(91, 107, 124),
+    )
 
     FIG.mkdir(parents=True, exist_ok=True)
     doc.save(OUT)

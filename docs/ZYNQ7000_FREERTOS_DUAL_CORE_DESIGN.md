@@ -2,12 +2,13 @@
 
 | 项目 | 内容 |
 |------|------|
-| 文档版本 | 1.1 |
+| 文档版本 | 1.2 |
 | 目标平台 | Xilinx/AMD Zynq-7000（双核 Cortex-A9） |
 | RTOS | FreeRTOS（Kernel + 可选 SMP / OpenAMP） |
 | 文档类型 | 详细设计（HLD + LLD） |
-| 状态 | 设计基线 |
+| 状态 | 设计基线（硬件事实已对照官方资料抽查；板级参数为 TBD） |
 | Word 版 | [`docs/zynq7000_freertos/Zynq7000_FreeRTOS_Dual_Core_Design.docx`](./zynq7000_freertos/Zynq7000_FreeRTOS_Dual_Core_Design.docx)（含 8 张示意图） |
+| 可信度说明 | 见 [附录 D](#附录-d准确性说明与参考文献) |
 
 ---
 
@@ -191,17 +192,20 @@
 
 ## 5. 内存与链接设计
 
-### 5.1 推荐地址划分（DDR 512 MB 示例，可按板卡裁剪）
+### 5.1 推荐地址划分（**TBD / 板级配置模板**）
 
-| 区域 | 基址（示例） | 大小 | 属性 | 归属 |
-|------|--------------|------|------|------|
+> **重要：** 下表地址与大小仅为便于讨论的**示例模板**，不是某块具体开发板的实测映射。落地前必须按板卡 DDR 容量、FSBL、链接脚本、MMU 表、Vivado Address Editor 重新填写，并在 CI 中检查双镜像区间不相交。
+
+| 区域 | 基址（示例 · TBD） | 大小（示例 · TBD） | 属性 | 归属 |
+|------|--------------------|--------------------|------|------|
 | CPU0 代码/数据/堆/栈 | `0x00100000` | 64 MB | Cacheable | CPU0 |
 | CPU1 代码/数据/堆/栈 | `0x04100000` | 64 MB | Cacheable | CPU1 |
-| 共享 IPC 区 | `0xFFFF0000`（OCM 高段）或 DDR `0x08000000` | 64–256 KB | 见下 | 双核 |
-| CPU1 启动桩 / 向量 | `0xFFFFFF00` 相关 / 约定入口 | — | — | 启动 |
-| 保留给 Linux/FSBL 等 | 低端 `0x00000000` 一带 | 按启动方案 | — | Boot |
+| 共享 IPC 区 | OCM 高段 `0xFFFF0000` 或 DDR 某段 | 64–256 KB | 见下 | 双核 |
+| CPU1 启动向量约定 | `0xFFFFFFF0`（官方约定，非 TBD） | 4 B | 启动协议 | BootROM/CPU0 |
+| BootROM CPU1 WFE 区 | `0xFFFFFE00`～`0xFFFFFFF0`（官方保留） | — | 启动 | Boot |
+| 其它保留 | 按启动方案 | TBD | — | Boot / 其它 |
 
-> 实际地址必须与 FSBL、`lscript.ld`、MMU 表、Vivado Address Editor 一致。上表为设计模板。
+**非 TBD（硬件/协议约定，见 UG585）：** CPU1 唤醒前须向 `0xFFFFFFF0` 写入入口地址，再执行 `SEV`；`0xFFFFFE00`～`0xFFFFFFF0` 在第二核成功启动前属保留区。
 
 ### 5.2 共享区 Cache 策略（三选一）
 
@@ -638,6 +642,94 @@ UBaseType_t m = vTaskCoreAffinityGet(h);
 - [ ] CPU1 启动地址与入口一致
 - [ ] 栈溢出钩子与 malloc 失败钩子已启用
 - [ ] 双核心跳与超时复位策略已定义
+- [ ] 第 5.1 节内存表已替换为板级最终地址（不再保留示例 TBD）
+- [ ] 附录 D 中“未核对/待板级确认”项已关闭或有豁免记录
+
+---
+
+## 附录 D：准确性说明与参考文献
+
+### D.1 文档定位与可信度
+
+本文初版为基于 Zynq / FreeRTOS 领域知识整理的**设计基线**，并非在撰稿时对每一句做官方手册逐条签核。  
+v1.2 起增加本附录：对关键硬件与启动事实对照 AMD/Xilinx 与 FreeRTOS 公开资料做了**抽查核对**；对任务划分、示例地址、延迟指标等仍明确标为**工程模板 / TBD**，落地前须板级确认。
+
+| 可信度标签 | 含义 |
+|------------|------|
+| **已核对** | 与下列权威资料表述一致，可作为设计前提 |
+| **工程建议** | 业界常见做法或本文推荐，合理但非唯一标准答案 |
+| **TBD / 板级** | 示例值或目标值；必须按具体板卡、BSP、实测改写 |
+| **待端口确认** | 依赖具体 FreeRTOS/BSP 移植是否支持，不能默认开箱即用 |
+
+### D.2 已核对项
+
+| 主题 | 结论摘要 | 主要依据 |
+|------|----------|----------|
+| 双核 Cortex-A9；每核私有 L1；共享 L2（PL310，典型 512 KB） | 正确 | UG585（L2 / SCU 章节） |
+| SCU 参与 L1 数据一致性；I/D 之间一致性需软件维护 | 正确 | UG585 |
+| CPU1 由 BootROM 置 WFE；CPU0 写 `0xFFFFFFF0` 后 `SEV` 唤醒 | 正确 | UG585 *Starting Code on CPU 1* |
+| `0xFFFFFE00`～`0xFFFFFFF0` 启动相关保留 | 正确 | UG585 |
+| GIC 可按 CPU target 将中断路由到 CPU0 / CPU1 / 双核 | 正确 | UG585（ICDIPTR / targeting） |
+| AMP 双镜像 + 共享内存 / 信号量式握手为官方推荐路径之一 | 正确（示例多为 bare-metal） | XAPP1079、XAPP1078 |
+| FreeRTOS SMP 存在 `configNUMBER_OF_CORES`、`configUSE_CORE_AFFINITY`、`vTaskCoreAffinitySet` | API 真实 | FreeRTOS SMP 文档 / Kernel |
+
+### D.3 工程建议项（非唯一标准）
+
+| 主题 | 说明 |
+|------|------|
+| 量产优先 AMP，SMP 作备选 | 基于 Zynq 生态成熟度与故障隔离的工程判断；非芯片强制 |
+| IPC 默认 Non-cacheable + SGI 门铃 | 常见稳妥做法；也可用 OCM、OpenAMP/RPMsg 或 cacheable+软件维护 |
+| 管理任务放 CPU0、硬实时放 CPU1 | 推荐分区策略；可按产品改 |
+| 禁止跨核直接操作对方 FreeRTOS 对象（AMP） | 正确的隔离原则；AMP 下两内核本不共享这些对象 |
+
+### D.4 TBD / 板级确认项
+
+| 主题 | 文档中的表述 | 落地要求 |
+|------|--------------|----------|
+| DDR 分区基址与大小 | 如 `0x00100000` / `0x04100000`、64 MB | 按板卡改；CI 查 map 不相交 |
+| IPC 区绝对地址与长度 | OCM 或 DDR 示例 | 写进链接脚本与 MMU 表 |
+| CPU1 镜像入口 | 示例 `0x04100000` | 与 ELF/FSBL 一致；写入 `0xFFFFFFF0` 的是该入口 |
+| 任务表、优先级、周期 | 第 4.3 节示例 | 按业务重做 |
+| 核间延迟“典型 &lt; 数十 µs” | 设计目标 | 示波器 / 计数器实测 P50/P99 |
+| SGI 号（文中示例 #15） | 示例 | 避开已占用 SGI；两镜像约定一致 |
+| `configTICK_RATE_HZ`、堆大小等 | 建议值 | 按负载与测量调整 |
+| 器件主频（667/766/866 MHz 等） | 视器件 | 查具体型号与约束 |
+
+### D.5 待端口 / 生态确认项
+
+| 主题 | 风险 | 建议 |
+|------|------|------|
+| Zynq-7000 上 FreeRTOS **SMP** 官方完整端口 | 成熟度因 BSP/版本而异 | 量产勿默认 SMP；先 AMP |
+| 双 FreeRTOS AMP（而非 Linux+BM / BM+BM） | XAPP 示例多为其它组合 | 可借鉴启动与内存隔离，IPC 自研或 OpenAMP |
+| OpenAMP 主从角色与内存布局 | 依赖所选示例工程 | 按 AMD/Xilinx OpenAMP 例程裁剪 |
+| CPU1 曾被拉起后再休眠/复位 | 仅写 `0xFFFFFFF0`+SEV 可能不够 | 参考 AR#53828 / XAPP 复位再入 WFE 流程 |
+
+### D.6 参考文献
+
+| 编号 | 文献 | 用途 |
+|------|------|------|
+| [1] | AMD/Xilinx **UG585** *Zynq-7000 SoC Technical Reference Manual* | PS 架构、Cache/SCU/L2、GIC、CPU1 启动 |
+| [2] | UG585 章节 *Starting Code on CPU 1* | `0xFFFFFFF0`、SEV、保留地址 |
+| [3] | **XAPP1079** *Simple AMP: Bare-Metal System Running on Both Cortex-A9 Processors* | AMP 双核、内存/OCM、拉核示例 |
+| [4] | **XAPP1078** *Simple AMP: Linux and Bare-Metal on Both Zynq Processors* | AMP 异构、FSBL/启动向量实践 |
+| [5] | Xilinx **AR#53828**（CPU1 复位 / 再拉起相关） | CPU1 非 WFE 时的恢复步骤 |
+| [6] | FreeRTOS SMP 说明（[SMP.md](https://github.com/FreeRTOS/FreeRTOS-SMP-Demos/blob/main/SMP.md)） | 亲和 API 与 SMP 配置项 |
+| [7] | FreeRTOS-Kernel 模板 `FreeRTOSConfig.h`（SMP 段） | `configNUMBER_OF_CORES` 等宏 |
+| [8] | OpenAMP / libmetal 官方文档与 AMD 例程 | 可选标准化 RPMsg IPC |
+| [9] | Arm Cortex-A9 MPCore / GIC 架构文档 | SGI、亲和、一致性背景 |
+| [10] | 项目板级资料：原理图、FSBL、`lscript.ld`、Vivado 地址、BSP | **最终地址与外设绑定的权威来源** |
+
+在线入口（可能随 AMD 文档站点改版）：
+
+- UG585：https://docs.amd.com/r/en-US/ug585-zynq-7000-SoC-TRM  
+- Starting Code on CPU 1：https://docs.amd.com/r/en-US/ug585-zynq-7000-SoC-TRM/Starting-Code-on-CPU-1  
+
+### D.7 使用本文时的建议读法
+
+1. 把 **D.2** 当作可依赖的硬件/协议前提。  
+2. 把 **D.3** 当作评审时可挑战的设计选择。  
+3. 把 **D.4 / D.5** 当成开工前的检查单，关闭前不要冻结内存图与量产架构。  
+4. 发生争议时，以 **[1][2][10]** 为准，而不是以本文示例地址为准。
 
 ---
 
@@ -647,3 +739,4 @@ UBaseType_t m = vTaskCoreAffinityGet(h);
 |------|------|------|
 | 1.0 | 2026-12-07 | 初版：AMP 主方案 + SMP 备选，覆盖亲和、内存、启动、IPC、中断与验收 |
 | 1.1 | 2026-12-07 | 增加 Word 版与架构/启动/内存/IPC/中断等示意图 |
+| 1.2 | 2026-12-07 | 附录 D：准确性说明、已核对/TBD 分项、参考文献；内存表示例标为板级 TBD |
