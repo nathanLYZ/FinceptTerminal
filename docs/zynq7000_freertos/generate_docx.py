@@ -316,71 +316,92 @@ def fig_memory_map() -> Path:
 
 
 def fig_boot_flow() -> Path:
-    fig, ax = plt.subplots(figsize=(11.4, 7.2))
-    ax.set_xlim(0, 11.4)
-    ax.set_ylim(0, 7.2)
+    """Boot swimlanes aligned with UG585 + doc §6 (scheduler before heartbeat wait)."""
+    fig, ax = plt.subplots(figsize=(11.6, 8.0))
+    ax.set_xlim(0, 11.6)
+    ax.set_ylim(0, 8.0)
     ax.axis("off")
-    text(ax, 5.7, 6.9, "图 5  双核启动与握手流程", size=14, weight="bold", color=C["title"])
+    text(ax, 5.8, 7.7, "图 5  双核启动与握手流程（对照 UG585）", size=14, weight="bold", color=C["title"])
 
     # Lane backgrounds
-    rounded(ax, (0.25, 0.35), 2.4, 6.2, "#F0F3F6", C["line"], lw=1.0, radius=0.02, z=0)
-    rounded(ax, (2.9, 0.35), 3.9, 6.2, C["cpu0_bg"], "#B7D7E2", lw=1.0, radius=0.02, z=0)
-    rounded(ax, (7.05, 0.35), 4.05, 6.2, C["cpu1_bg"], "#B9DCC8", lw=1.0, radius=0.02, z=0)
+    rounded(ax, (0.2, 0.25), 2.45, 7.1, "#F0F3F6", C["line"], lw=1.0, radius=0.02, z=0)
+    rounded(ax, (2.85, 0.25), 4.0, 7.1, C["cpu0_bg"], "#B7D7E2", lw=1.0, radius=0.02, z=0)
+    rounded(ax, (7.1, 0.25), 4.2, 7.1, C["cpu1_bg"], "#B9DCC8", lw=1.0, radius=0.02, z=0)
 
-    text(ax, 1.45, 6.25, "公共启动", size=11, weight="bold", color=C["hw"])
-    text(ax, 4.85, 6.25, "CPU0 泳道", size=11, weight="bold", color=C["cpu0"])
-    text(ax, 9.05, 6.25, "CPU1 泳道", size=11, weight="bold", color=C["cpu1"])
+    text(ax, 1.4, 7.1, "公共启动", size=11, weight="bold", color=C["hw"])
+    text(ax, 4.85, 7.1, "CPU0 泳道", size=11, weight="bold", color=C["cpu0"])
+    text(ax, 9.2, 7.1, "CPU1 泳道", size=11, weight="bold", color=C["cpu1"])
 
-    # Common steps top-down
+    # Common
     common = [
-        (5.55, "Power On"),
-        (4.75, "BootROM"),
-        (3.95, "FSBL 初始化 DDR"),
+        (6.45, "Power On"),
+        (5.7, "BootROM"),
+        (4.95, "FSBL：初始化 DDR\n并加载双核镜像"),
     ]
     for i, (y, label) in enumerate(common):
-        rounded(ax, (0.45, y - 0.28), 2.0, 0.56, C["hw_bg"], C["hw"])
-        text(ax, 1.45, y, label, size=9)
+        rounded(ax, (0.4, y - 0.3), 2.05, 0.6, C["hw_bg"], C["hw"])
+        text(ax, 1.4, y, label, size=8.5)
         if i:
-            arrow(ax, (1.45, common[i - 1][0] - 0.28), (1.45, y + 0.28), C["hw"])
+            arrow(ax, (1.4, common[i - 1][0] - 0.3), (1.4, y + 0.3), C["hw"])
 
-    # Branch to CPU0
-    arrow(ax, (2.45, 3.95), (3.15, 5.55), C["cpu0"], lw=1.6, rad=-0.1)
+    # CPU1 early WFE (official)
+    rounded(ax, (7.35, 5.35), 3.7, 1.35, "#E8EEE8", C["muted"], lw=1.2)
+    text(ax, 9.2, 6.35, "BootROM 后保持 WFE", size=9, weight="bold", color=C["muted"])
+    text(ax, 9.2, 5.8, "在 0xFFFFFE00 一带等待事件\n（尚未跑应用镜像）", size=8, color=C["muted"])
+    arrow(ax, (2.45, 5.7), (7.35, 6.0), C["muted"], lw=1.2, rad=-0.05)
+    text(ax, 4.7, 6.35, "CPU1→WFE", size=8, color=C["muted"])
+
+    # Branch FSBL → CPU0 app
+    arrow(ax, (2.45, 4.95), (3.1, 6.45), C["cpu0"], lw=1.6, rad=-0.08)
 
     cpu0 = [
-        (5.55, "进入 FreeRTOS Image A"),
-        (4.75, "初始化 UART / GIC / Timer"),
-        (3.95, "初始化 SharedIPC\n写 Magic / Version"),
-        (3.15, "创建本核任务表"),
-        (2.35, "写 0xFFFFFFF0 + SEV\n唤醒 CPU1"),
-        (1.40, "确认心跳后开业务\nvTaskStartScheduler()"),
+        (6.45, "跳入 Image A（main）\n调度器尚未启动"),
+        (5.7, "初始化 UART / GIC / Timer"),
+        (4.95, "初始化 SharedIPC\n写 Magic / Version"),
+        (4.15, "① 先写 0xFFFFFFF0\n再 DSB + SEV 唤醒 CPU1"),
+        (3.35, "创建本核任务\n（含 tBootMgr / IPC）"),
+        (2.55, "vTaskStartScheduler()"),
+        (1.55, "tBootMgr：等 heartbeat\n再使能跨核业务"),
     ]
     for i, (y, label) in enumerate(cpu0):
-        rounded(ax, (3.15, y - 0.32), 3.4, 0.64, C["box"], C["cpu0"], lw=1.4)
-        text(ax, 4.85, y, label, size=8.5)
+        rounded(ax, (3.1, y - 0.32), 3.5, 0.64, C["box"], C["cpu0"], lw=1.4)
+        text(ax, 4.85, y, label, size=8)
         if i:
             arrow(ax, (4.85, cpu0[i - 1][0] - 0.32), (4.85, y + 0.32), C["cpu0"])
 
     cpu1 = [
-        (3.95, "从约定入口启动"),
-        (3.15, "本核 MMU / Cache / GIC"),
-        (2.35, "等待 SharedIPC.magic\n写 heartbeat_cpu1"),
-        (1.40, "创建本核任务\nvTaskStartScheduler()"),
+        (4.15, "被 SEV 唤醒，读 0xFFFFFFF0\n跳转到约定入口"),
+        (3.35, "本核 MMU / Cache / GIC"),
+        (2.55, "见 Magic 后写\nheartbeat_cpu1"),
+        (1.55, "创建本核任务\nvTaskStartScheduler()"),
     ]
     for i, (y, label) in enumerate(cpu1):
-        rounded(ax, (7.3, y - 0.32), 3.5, 0.64, C["box"], C["cpu1"], lw=1.4)
-        text(ax, 9.05, y, label, size=8.5)
+        rounded(ax, (7.35, y - 0.32), 3.7, 0.64, C["box"], C["cpu1"], lw=1.4)
+        text(ax, 9.2, y, label, size=8)
         if i:
-            arrow(ax, (9.05, cpu1[i - 1][0] - 0.32), (9.05, y + 0.32), C["cpu1"])
+            arrow(ax, (9.2, cpu1[i - 1][0] - 0.32), (9.2, y + 0.32), C["cpu1"])
 
-    # Wake and handshake annotations
-    arrow(ax, (6.55, 2.35), (7.3, 3.95), C["ipc"], lw=2.0, rad=-0.15)
-    text(ax, 7.15, 3.25, "① 唤醒", size=9, color=C["ipc"], weight="bold")
+    # ① wake
+    arrow(ax, (6.6, 4.15), (7.35, 4.15), C["ipc"], lw=2.2)
+    text(ax, 7.0, 4.45, "① 唤醒", size=9, color=C["ipc"], weight="bold")
 
-    arrow(ax, (6.55, 3.95), (7.3, 2.35), C["ipc"], lw=1.7, rad=0.2)
-    text(ax, 6.85, 2.95, "② 握手", size=9, color=C["ipc"], weight="bold")
+    # magic visibility before wake (prerequisite, not full handshake)
+    arrow(ax, (6.6, 4.95), (7.35, 5.5), C["muted"], lw=1.2, style="->", rad=0.1)
+    text(ax, 7.05, 5.35, "Magic 已可见", size=7.5, color=C["muted"])
 
-    rounded(ax, (7.5, 5.25), 3.2, 0.7, C["ipc_bg"], C["ipc"])
-    text(ax, 9.1, 5.6, "双边就绪后使能跨核业务流量", size=8.5, color=C["ipc"])
+    # ② handshake after both can observe shared fields
+    arrow(ax, (7.35, 2.55), (6.6, 1.55), C["ipc"], lw=1.8, rad=0.15)
+    text(ax, 6.7, 2.15, "② 握手", size=9, color=C["ipc"], weight="bold")
+
+    rounded(ax, (0.4, 0.45), 2.05, 1.4, C["ipc_bg"], C["ipc"])
+    text(
+        ax,
+        1.4,
+        1.15,
+        "UG585 硬性顺序：\n1) 写 0xFFFFFFF0\n2) 再执行 SEV\n≠ 软件中断(SGI)",
+        size=7.5,
+        color=C["ipc"],
+    )
 
     return save_fig(fig, "fig05_boot_flow.png")
 
@@ -637,7 +658,7 @@ def set_page(doc):
         footer.is_linked_to_previous = False
         p = footer.paragraphs[0]
         p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        run = p.add_run("Zynq-7000 双核 FreeRTOS 任务亲和详细设计  ·  v1.2")
+        run = p.add_run("Zynq-7000 双核 FreeRTOS 任务亲和详细设计  ·  v1.3")
         set_run_font(run, size=8, color=(120, 130, 140))
 
 
@@ -659,7 +680,7 @@ def build_docx(figures: dict[str, Path]) -> Path:
     set_run_font(r, size=12, color=(31, 111, 139))
 
     meta = [
-        ("文档版本", "1.2（Word 版，含示意图 + 参考文献）"),
+        ("文档版本", "1.3（Word 版；启动图已按 UG585 修正）"),
         ("目标平台", "Xilinx/AMD Zynq-7000（双核 Cortex-A9）"),
         ("RTOS", "FreeRTOS（Kernel + 可选 SMP / OpenAMP）"),
         ("文档类型", "详细设计（HLD + LLD）"),
@@ -858,21 +879,32 @@ def build_docx(figures: dict[str, Path]) -> Path:
 
     # 6
     add_heading(doc, "6 启动与核拉起流程", 1)
-    add_picture(doc, figures["boot"], caption="图 5  双核启动与握手流程")
+    add_picture(doc, figures["boot"], caption="图 5  双核启动与握手流程（对照 UG585）")
+    add_para(
+        doc,
+        "UG585 硬性顺序：BootROM 后 CPU1 处于 WFE；CPU0 必须先写 0xFFFFFFF0，再执行 SEV（事件唤醒，不是 SGI）。"
+        "SharedIPC Magic 须在唤醒前写好。vTaskStartScheduler 之后由 tBootMgr 等 heartbeat，再使能跨核业务。",
+    )
     add_para(doc, "CPU0 侧唤醒伪代码：", bold=True, space_after=4)
     add_code(
         doc,
         "#define CPU1_START_ADDR   0xFFFFFFF0U\n"
-        "#define CPU1_ENTRY        0x04100000U\n\n"
+        "#define CPU1_ENTRY        0x04100000U  /* TBD：与链接脚本一致 */\n\n"
         "void Boot_StartCpu1(void) {\n"
-        "    Xil_Out32(CPU1_START_ADDR, CPU1_ENTRY);\n"
+        "    Xil_Out32(CPU1_START_ADDR, CPU1_ENTRY); /* 必须先写入口 */\n"
         "    dsb();\n"
-        "    sev();\n"
+        "    sev(); /* 再发事件；勿与 SGI 混淆 */\n"
         "}",
     )
     add_para(
         doc,
-        "握手：CPU0 写 SharedIPC.magic；CPU1 轮询成功后写 heartbeat；CPU0 的 tBootMgr 确认双边心跳后再使能跨核业务流量。",
+        "握手：① 唤醒 = 0xFFFFFFF0 + SEV；② 握手 = Magic/Heartbeat。若 CPU1 已不在 WFE，需按 AR#53828 复位再拉起。",
+    )
+    add_para(
+        doc,
+        "修订记录补充：v1.3 修正启动图与 §6，去掉“SEV=软件中断”及“调度前阻塞等心跳”的不一致。",
+        size=9,
+        color=(91, 107, 124),
     )
 
     # 7
@@ -1081,7 +1113,7 @@ def build_docx(figures: dict[str, Path]) -> Path:
 
     add_para(
         doc,
-        "修订记录：v1.0 Markdown 初版；v1.1 Word+示意图；v1.2 附录 D 准确性说明与参考文献，内存表示例标 TBD。",
+        "修订记录：v1.0 Markdown 初版；v1.1 Word+示意图；v1.2 附录 D；v1.3 启动图/§6 按 UG585 修正（WFE、先写后 SEV、调度后握手、SEV≠SGI）。",
         size=9,
         color=(91, 107, 124),
     )

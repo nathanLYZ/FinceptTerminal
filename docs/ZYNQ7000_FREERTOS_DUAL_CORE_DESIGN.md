@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |------|------|
-| 文档版本 | 1.2 |
+| 文档版本 | 1.3 |
 | 目标平台 | Xilinx/AMD Zynq-7000（双核 Cortex-A9） |
 | RTOS | FreeRTOS（Kernel + 可选 SMP / OpenAMP） |
 | 文档类型 | 详细设计（HLD + LLD） |
@@ -253,45 +253,56 @@ typedef struct {
 
 ### 6.1 启动序列
 
+对照 **UG585 *Starting Code on CPU 1***：BootROM 将 CPU1 置于 **WFE**；CPU0 必须**先**把入口地址写入 `0xFFFFFFF0`，**再**执行 **SEV**（这是事件唤醒，**不是** GIC 软件中断 SGI）。入口须为 32 字节对齐的 **ARM-32** 指令地址。
+
 ```
 Power On
   → BootROM
-  → FSBL（初始化 DDR、MMU 基础、加载镜像）
-  → CPU0 进入 FreeRTOS Image A
-       1) 硬件初始化（UART、GIC 基础、定时器）
-       2) 清零/初始化 SharedIPC
-       3) 创建本核任务（含 IPC、管理任务）
-       4) 将 CPU1 入口地址写入 0xFFFFFFF0
-       5) 发 SEV / 软件中断唤醒 CPU1
-       6) vTaskStartScheduler()
-  → CPU1 从约定入口运行 FreeRTOS Image B
-       1) 本核 MMU/Cache/GIC 目标配置
-       2) 等待 SharedIPC.magic 就绪
-       3) 创建本核任务
-       4) vTaskStartScheduler()
+       · CPU0 继续启动链
+       · CPU1 进入 WFE（保留区 0xFFFFFE00～0xFFFFFFF0 一带）
+  → FSBL（在 CPU0 上：初始化 DDR / 必要 MMU，加载 CPU0+CPU1 镜像）
+  → FSBL 跳转到 CPU0 应用（FreeRTOS Image A 的 main，此时调度器未启动）
+       1) 硬件初始化（UART、GIC 基础、定时器等）
+       2) 清零/初始化 SharedIPC，写入 Magic / Version
+          （须在唤醒 CPU1 之前完成，保证对端一启动就能看到）
+       3) ① 唤醒：写 CPU1 入口 → 0xFFFFFFF0，DSB，SEV
+       4) 创建本核任务（含 tBootMgr、IPC 接收等）
+       5) vTaskStartScheduler()
+       6) tBootMgr 等待 heartbeat_cpu1，再使能跨核业务流量
+  → CPU1（被 SEV 唤醒后）
+       1) 读取 0xFFFFFFF0，跳转到约定入口（Image B）
+       2) 本核 MMU / Cache / GIC 目标配置
+       3) 等待 SharedIPC.magic（带超时），成功后写 heartbeat_cpu1
+       4) 创建本核任务
+       5) vTaskStartScheduler()
 ```
+
+> **与旧版示意图的差异：** 心跳确认放在 **调度器启动之后** 由 `tBootMgr` 完成，而不是在 `vTaskStartScheduler()` 之前阻塞 main。这样与第 4.3 节任务表、§6.3 一致。若项目坚持“main 里轮询心跳再 start scheduler”，也可行，但需改任务职责说明。
 
 ### 6.2 CPU1 唤醒伪代码（CPU0 侧）
 
 ```c
 #define CPU1_START_ADDR   0xFFFFFFF0U
-#define CPU1_ENTRY        0x04100000U   /* 与链接脚本一致 */
+#define CPU1_ENTRY        0x04100000U   /* TBD：与链接脚本 / FSBL 一致 */
 
 void Boot_StartCpu1(void)
 {
-    /* 确保 CPU1 镜像已在 DDR 就位（FSBL 或 CPU0 拷贝） */
-    Xil_Out32(CPU1_START_ADDR, CPU1_ENTRY);
+    /* 确保 CPU1 镜像已在 DDR 就位（通常由 FSBL 加载） */
+    Xil_Out32(CPU1_START_ADDR, CPU1_ENTRY); /* 必须先写入口 */
     dsb();
-    sev();   /* 事件唤醒 */
+    sev();   /* 再发事件；勿与 SGI 混淆 */
 }
 ```
 
+若 CPU1 已不在 BootROM WFE（例如曾被拉起），仅 SEV 可能无效，需按 **AR#53828 / XAPP1079** 复位 CPU1 并恢复 WFE 桩后再走上述两步。
+
 ### 6.3 就绪握手
 
-1. CPU0 写 `SharedIPC.magic = IPC_MAGIC`，`version = IPC_VER`。
-2. CPU1 轮询 magic（带超时），成功后写 `heartbeat_cpu1`。
-3. CPU0 的 `tBootMgr` 确认双边心跳后再使能跨核业务流量。
+1. CPU0 在唤醒 CPU1 **之前**写 `SharedIPC.magic = IPC_MAGIC`，`version = IPC_VER`（可见性前置条件）。
+2. CPU1 启动后轮询 magic（带超时），成功后写 `heartbeat_cpu1`。
+3. CPU0 的 `tBootMgr`（调度器已运行）确认心跳后再使能跨核业务流量。
 
+图 5 中：**① 唤醒** = `0xFFFFFFF0` + `SEV`；**② 握手** = Magic/Heartbeat 共享内存协议（与 SGI 门铃是不同阶段的机制）。
 ---
 
 ## 7. 中断与核绑定
@@ -740,3 +751,4 @@ v1.2 起增加本附录：对关键硬件与启动事实对照 AMD/Xilinx 与 Fr
 | 1.0 | 2026-12-07 | 初版：AMP 主方案 + SMP 备选，覆盖亲和、内存、启动、IPC、中断与验收 |
 | 1.1 | 2026-12-07 | 增加 Word 版与架构/启动/内存/IPC/中断等示意图 |
 | 1.2 | 2026-12-07 | 附录 D：准确性说明、已核对/TBD 分项、参考文献；内存表示例标为板级 TBD |
+| 1.3 | 2026-12-07 | 修正图 5/§6：补 CPU1 WFE、强调先写 0xFFFFFFF0 再 SEV；心跳改由调度后 tBootMgr 完成；澄清 SEV≠SGI |
