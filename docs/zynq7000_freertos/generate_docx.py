@@ -658,7 +658,7 @@ def set_page(doc):
         footer.is_linked_to_previous = False
         p = footer.paragraphs[0]
         p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        run = p.add_run("Zynq-7000 双核 FreeRTOS 任务亲和详细设计  ·  v1.3")
+        run = p.add_run("Zynq-7000 双核 FreeRTOS 任务亲和详细设计  ·  v1.4")
         set_run_font(run, size=8, color=(120, 130, 140))
 
 
@@ -680,7 +680,7 @@ def build_docx(figures: dict[str, Path]) -> Path:
     set_run_font(r, size=12, color=(31, 111, 139))
 
     meta = [
-        ("文档版本", "1.3（Word 版；启动图已按 UG585 修正）"),
+        ("文档版本", "1.4（审查修正版；启动图按 UG585）"),
         ("目标平台", "Xilinx/AMD Zynq-7000（双核 Cortex-A9）"),
         ("RTOS", "FreeRTOS（Kernel + 可选 SMP / OpenAMP）"),
         ("文档类型", "详细设计（HLD + LLD）"),
@@ -883,6 +883,7 @@ def build_docx(figures: dict[str, Path]) -> Path:
     add_para(
         doc,
         "UG585 硬性顺序：BootROM 后 CPU1 处于 WFE；CPU0 必须先写 0xFFFFFFF0，再执行 SEV（事件唤醒，不是 SGI）。"
+        "入口地址须 32-bit（4 字节）对齐的 ARM-32 代码，不是 32 字节对齐。"
         "SharedIPC Magic 须在唤醒前写好。vTaskStartScheduler 之后由 tBootMgr 等 heartbeat，再使能跨核业务。",
     )
     add_para(doc, "CPU0 侧唤醒伪代码：", bold=True, space_after=4)
@@ -1113,7 +1114,7 @@ def build_docx(figures: dict[str, Path]) -> Path:
 
     add_para(
         doc,
-        "修订记录：v1.0 Markdown 初版；v1.1 Word+示意图；v1.2 附录 D；v1.3 启动图/§6 按 UG585 修正（WFE、先写后 SEV、调度后握手、SEV≠SGI）。",
+        "修订记录：v1.0–v1.3 见 Markdown；v1.4 审查修正（对齐单位、GIC 型号、OCM 高段 64KB、TTC=SPI、magic、任务域标注、tBootMgr、MMU）。",
         size=9,
         color=(91, 107, 124),
     )

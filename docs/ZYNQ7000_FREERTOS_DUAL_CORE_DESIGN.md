@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |------|------|
-| 文档版本 | 1.3 |
+| 文档版本 | 1.4 |
 | 目标平台 | Xilinx/AMD Zynq-7000（双核 Cortex-A9） |
 | RTOS | FreeRTOS（Kernel + 可选 SMP / OpenAMP） |
 | 文档类型 | 详细设计（HLD + LLD） |
@@ -51,7 +51,7 @@
 | SMP | Symmetric Multi-Processing，单内核跨多核调度 |
 | Affinity | 任务绑定到指定 CPU 集合 |
 | SCU | Snoop Control Unit，A9 硬件一致性单元 |
-| GIC | Generic Interrupt Controller（Zynq 为 GIC-400 兼容） |
+| GIC | Generic Interrupt Controller（Zynq-7000 为 Cortex-A9 MPCore 内集成的 GIC，属 GICv1 编程模型；**不是** GIC-400） |
 | OpenAMP | 开源 AMP 框架（RPMsg / remoteproc 风格） |
 | OCM | On-Chip Memory（256 KB） |
 | FSBL | First Stage Boot Loader |
@@ -116,7 +116,7 @@
 |------|-----|-----|
 | Zynq 生态成熟度 | 高（Xilinx 示例多） | 中（需 SMP 端口与充分验证） |
 | “任务到不同核”语义 | 自然：任务只在本镜像创建 | 显式 affinity API |
-| 故障隔离 | 强（一核异常可不拖死另一核镜像） | 弱（共享内核状态） |
+| 故障隔离 | 较强（独立镜像/堆；但共享 DDR/总线异常仍可能互相影响） | 弱（共享内核状态） |
 | 资源开销 | 双份内核 + 双堆 | 单内核，开销更小 |
 | IPC | 必须显式设计 | 可用队列/信号量（跨核需 SMP 安全） |
 | 推荐场景 | 工业控制、确定性强、量产稳妥 | 负载均衡、统一任务模型 |
@@ -138,7 +138,7 @@
 ```
                  ┌──────────────────────────────────────┐
                  │              应用层                   │
-                 │  CtrlTasks(CPU0) │  AcqTasks(CPU1)   │
+                 │  MgmtTasks(CPU0) │  Ctrl/Acq(CPU1)   │
                  └────────┬─────────┴─────────┬─────────┘
                           │                   │
                  ┌────────▼─────────┐ ┌───────▼─────────┐
@@ -177,7 +177,7 @@
 
 | 任务名 | 核 | 优先级 | 周期 | 栈 | 说明 |
 |--------|----|--------|------|-----|------|
-| `tBootMgr` | CPU0 | 4 | — | 1 KB | 拉起 CPU1、健康检查 |
+| `tBootMgr` | CPU0 | 4 | — | 1 KB | 等 CPU1 心跳、使能跨核业务、健康检查（拉核在 main） |
 | `tNetSvc` | CPU0 | 3 | 事件 | 4 KB | lwIP / 通信 |
 | `tLogger` | CPU0 | 2 | 100 ms | 2 KB | 日志落盘/串口 |
 | `tIpcRx0` | CPU0 | 5 | 事件 | 2 KB | 收 CPU1 消息 |
@@ -200,7 +200,7 @@
 |------|--------------------|--------------------|------|------|
 | CPU0 代码/数据/堆/栈 | `0x00100000` | 64 MB | Cacheable | CPU0 |
 | CPU1 代码/数据/堆/栈 | `0x04100000` | 64 MB | Cacheable | CPU1 |
-| 共享 IPC 区 | OCM 高段 `0xFFFF0000` 或 DDR 某段 | 64–256 KB | 见下 | 双核 |
+| 共享 IPC 区 | OCM 高段 `0xFFFF0000`（窗口通常 **64 KB**）或 DDR 某段 | OCM≤64 KB；DDR 可更大 | 见下 | 双核 |
 | CPU1 启动向量约定 | `0xFFFFFFF0`（官方约定，非 TBD） | 4 B | 启动协议 | BootROM/CPU0 |
 | BootROM CPU1 WFE 区 | `0xFFFFFE00`～`0xFFFFFFF0`（官方保留） | — | 启动 | Boot |
 | 其它保留 | 按启动方案 | TBD | — | Boot / 其它 |
@@ -234,7 +234,7 @@ SharedIPC (例: 64 KB)
 
 ```c
 typedef struct {
-    volatile uint32_t magic;      /* 0xA5F00T00 */
+    volatile uint32_t magic;      /* e.g. 0xA5F00001 */
     volatile uint32_t version;    /* 协议版本 */
     volatile uint32_t write_idx;  /* 只由生产者写 */
     volatile uint32_t read_idx;   /* 只由消费者写 */
@@ -253,7 +253,7 @@ typedef struct {
 
 ### 6.1 启动序列
 
-对照 **UG585 *Starting Code on CPU 1***：BootROM 将 CPU1 置于 **WFE**；CPU0 必须**先**把入口地址写入 `0xFFFFFFF0`，**再**执行 **SEV**（这是事件唤醒，**不是** GIC 软件中断 SGI）。入口须为 32 字节对齐的 **ARM-32** 指令地址。
+对照 **UG585 *Starting Code on CPU 1***：BootROM 将 CPU1 置于 **WFE**；CPU0 必须**先**把入口地址写入 `0xFFFFFFF0`，**再**执行 **SEV**（这是事件唤醒，**不是** GIC 软件中断 SGI）。入口须为 **32-bit（4 字节）对齐** 的 **ARM-32** 指令地址（**不是** 32 字节对齐）。
 
 ```
 Power On
@@ -319,26 +319,33 @@ void Boot_StartCpu1(void)
 
 | 中断源 | Target | 处理核 |
 |--------|--------|--------|
-| TTC / 私有定时器（调度节拍） | 各核 PPI | 本核 SysTick |
-| 以太网 | CPU0 | CPU0 |
+| CPU 私有定时器 / 全局定时器（常见 tick 源） | PPI（每核私有） | 本核 SysTick |
+| TTC（若用作 tick 或外设定时） | SPI（需设 CPU target） | 绑定到使用它的核 |
+| 以太网 | CPU0（SPI target `0x01`） | CPU0 |
 | UART0 控制台 | CPU0 | CPU0 |
 | PL IRQ_F2P[0] 采样完成 | CPU1 | CPU1 |
-| SGI 15（IPC 门铃） | 对端核 | 对端 `tIpcRx*` |
+| SGI 0–15（IPC 门铃，文中示例 #15） | 写 ICDSGIR 时指定对端 | 对端 `tIpcRx*` |
 
 ### 7.2 核间门铃（SGI）
 
 使用 Software Generated Interrupt 通知对端：
 
 ```c
-/* 向 CPU1 发 SGI#15 */
+/* 向 CPU1 发 SGI#15（示例；落地前确认未被 BSP/其它模块占用） */
 void Ipc_RingDoorbellToCpu1(void)
 {
-    /* ICDSGIR: SGIID=15, target list filter=0, CPU target list=0x2 */
+    /*
+     * ICDSGIR / GICD_SGIR:
+     *  [3:0]   SGIINTID = 15
+     *  [23:16] CPUTargetList = 0x02 → CPU1
+     *  [25:24] TargetListFilter = 0b00 → 使用 CPUTargetList
+     * 实际工程优先用 XScuGic_SoftwareIntr() 等 BSP API，避免手写地址。
+     */
     Xil_Out32(GIC_ICDSGIR, (15U) | (0x2U << 16));
 }
 ```
 
-ISR 中：清中断 → `xSemaphoreGiveFromISR` / `vTaskNotifyGiveFromISR` → 任务读环形队列。
+ISR 中：按 GIC 流程应答/结束中断（读 ICCIAR、写 ICCEOIR 等，或走 BSP 包装）→ `xSemaphoreGiveFromISR` / `vTaskNotifyGiveFromISR` → 任务读环形队列。
 
 ### 7.3 FreeRTOS 节拍
 
@@ -486,7 +493,7 @@ BaseType_t Ipc_Recv(IpcMsg *msg, TickType_t timeout); /* 本核接收任务调�
 
 | 接口 | 约定 |
 |------|------|
-| AXI-MM | CPU1 控制回路读写寄存器；地址在 MPU/MMU 可访问区 |
+| AXI-MM | CPU1 控制回路读写寄存器；地址须在本核 MMU 映射可访问区（A9 为 MMU，非 MPU） |
 | IRQ_F2P | 绑定到 CPU1；ISR 通知 `tAdcProc` |
 | DMA | 描述符放 Non-cache 或严格 cache 维护；完成中断与处理任务同核 |
 | 看门狗 | 建议由硬实时核（CPU1）周期喂狗；CPU0 异常不得阻塞喂狗路径 |
@@ -681,6 +688,9 @@ v1.2 起增加本附录：对关键硬件与启动事实对照 AMD/Xilinx 与 Fr
 | CPU1 由 BootROM 置 WFE；CPU0 写 `0xFFFFFFF0` 后 `SEV` 唤醒 | 正确 | UG585 *Starting Code on CPU 1* |
 | `0xFFFFFE00`～`0xFFFFFFF0` 启动相关保留 | 正确 | UG585 |
 | GIC 可按 CPU target 将中断路由到 CPU0 / CPU1 / 双核 | 正确 | UG585（ICDIPTR / targeting） |
+| CPU1 入口须 **32-bit 对齐** 的 ARM-32 代码 | 正确（勿写成 32 字节对齐） | UG585 Starting Code on CPU 1 |
+| OCM 总量 256 KB；高地址窗口 `0xFFFF0000` 通常为高 64 KB | 正确 | UG585 / XAPP1079 |
+| Zynq-7000 GIC 为 MPCore 集成 GIC（GICv1 模型），不是 GIC-400 | 正确 | UG585 |
 | AMP 双镜像 + 共享内存 / 信号量式握手为官方推荐路径之一 | 正确（示例多为 bare-metal） | XAPP1079、XAPP1078 |
 | FreeRTOS SMP 存在 `configNUMBER_OF_CORES`、`configUSE_CORE_AFFINITY`、`vTaskCoreAffinitySet` | API 真实 | FreeRTOS SMP 文档 / Kernel |
 
@@ -752,3 +762,4 @@ v1.2 起增加本附录：对关键硬件与启动事实对照 AMD/Xilinx 与 Fr
 | 1.1 | 2026-12-07 | 增加 Word 版与架构/启动/内存/IPC/中断等示意图 |
 | 1.2 | 2026-12-07 | 附录 D：准确性说明、已核对/TBD 分项、参考文献；内存表示例标为板级 TBD |
 | 1.3 | 2026-12-07 | 修正图 5/§6：补 CPU1 WFE、强调先写 0xFFFFFFF0 再 SEV；心跳改由调度后 tBootMgr 完成；澄清 SEV≠SGI |
+| 1.4 | 2026-12-07 | 审查修正：入口为 32-bit 对齐非 32 字节；GIC 非 GIC-400；OCM 高段通常 64KB；TTC 为 SPI；magic 非法十六进制；4.1 任务域标注；tBootMgr 职责；A9 用 MMU |
