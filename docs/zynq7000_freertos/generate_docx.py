@@ -240,7 +240,7 @@ def fig_task_affinity() -> Path:
     text(ax, 8.3, 5.4, "CPU1  ·  硬实时控制域", size=12, weight="bold", color=C["cpu1"])
 
     cpu0_tasks = [
-        ("tBootMgr", "P4", "拉起 CPU1 / 握手"),
+        ("tBootMgr", "P4", "等心跳 / 放行业务"),
         ("tIpcRx0", "P5", "收 CPU1 消息"),
         ("tNetSvc", "P3", "网络 / 通信服务"),
         ("tLogger", "P2", "日志落盘 / 串口"),
@@ -289,7 +289,7 @@ def fig_memory_map() -> Path:
     y = 0.6
     for h, label, fill, edge, addr in [
         (0.7, "其它 / 预留", C["box"], C["line"], "高地址"),
-        (1.15, "Shared IPC\n64–256 KB\nNon-cacheable 或 OCM", C["ipc_bg"], C["ipc"], "IPC 基址"),
+        (1.15, "Shared IPC（推荐 DDR）\nNon-cacheable\nOCM 须避开 Boot 保留区", C["ipc_bg"], C["ipc"], "IPC 基址"),
         (1.7, "CPU1 Image\n代码 / 数据 / 堆 / 栈\n例 64 MB Cacheable", C["cpu1_bg"], C["cpu1"], "0x0410_0000"),
         (1.7, "CPU0 Image\n代码 / 数据 / 堆 / 栈\n例 64 MB Cacheable", C["cpu0_bg"], C["cpu0"], "0x0010_0000"),
         (0.7, "Boot / FSBL 保留", C["hw_bg"], C["hw"], "0x0000_0000"),
@@ -306,7 +306,7 @@ def fig_memory_map() -> Path:
 
     rounded(ax, (5.5, 2.7), 4.5, 1.6, C["box"], C["ipc"])
     text(ax, 7.75, 3.9, "IPC Cache 策略", size=11, weight="bold", color=C["ipc"])
-    text(ax, 7.75, 3.25, "默认：Non-cacheable 共享区\n大数据：DMA + 严格 cache 维护\n小消息可走 OCM", size=9)
+    text(ax, 7.75, 3.25, "默认：DDR Non-cacheable IPC\nOCM 可用但须避开\n0xFFFFFE00–0xFFFFFFF0", size=9)
 
     rounded(ax, (5.5, 0.7), 4.5, 1.6, C["box"], C["cpu1"])
     text(ax, 7.75, 1.9, "SharedIPC 内部", size=11, weight="bold", color=C["cpu1"])
@@ -658,7 +658,7 @@ def set_page(doc):
         footer.is_linked_to_previous = False
         p = footer.paragraphs[0]
         p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        run = p.add_run("Zynq-7000 双核 FreeRTOS 任务亲和详细设计  ·  v1.4")
+        run = p.add_run("Zynq-7000 双核 FreeRTOS 任务亲和详细设计  ·  v1.5")
         set_run_font(run, size=8, color=(120, 130, 140))
 
 
@@ -680,7 +680,7 @@ def build_docx(figures: dict[str, Path]) -> Path:
     set_run_font(r, size=12, color=(31, 111, 139))
 
     meta = [
-        ("文档版本", "1.4（审查修正版；启动图按 UG585）"),
+        ("文档版本", "1.5（再审修正；IPC/OCM/tick 澄清）"),
         ("目标平台", "Xilinx/AMD Zynq-7000（双核 Cortex-A9）"),
         ("RTOS", "FreeRTOS（Kernel + 可选 SMP / OpenAMP）"),
         ("文档类型", "详细设计（HLD + LLD）"),
@@ -846,7 +846,7 @@ def build_docx(figures: dict[str, Path]) -> Path:
         doc,
         ["任务名", "核", "优先级", "周期", "说明"],
         [
-            ["tBootMgr", "CPU0", "4", "—", "拉起 CPU1、健康检查"],
+            ["tBootMgr", "CPU0", "4", "—", "等心跳、放行跨核业务"],
             ["tNetSvc", "CPU0", "3", "事件", "lwIP / 通信"],
             ["tLogger", "CPU0", "2", "100 ms", "日志"],
             ["tIpcRx0", "CPU0", "5", "事件", "收 CPU1 消息"],
@@ -863,8 +863,9 @@ def build_docx(figures: dict[str, Path]) -> Path:
     add_picture(doc, figures["mem"], caption="图 4  推荐内存布局")
     add_para(
         doc,
-        "重要：文中内存基址与大小仅为 TBD/板级配置模板，不是具体开发板实测映射。落地前必须按 DDR、FSBL、链接脚本、MMU、Vivado Address Editor 重填。"
-        "非 TBD：CPU1 唤醒须向 0xFFFFFFF0 写入口再 SEV（UG585）。共享区默认 Non-cacheable；大数据走 DMA/PL。",
+        "重要：文中内存基址与大小仅为 TBD/板级配置模板。IPC 默认推荐 DDR Non-cacheable；"
+        "若用 OCM 高段 0xFFFF0000，必须避开 Boot 保留区 0xFFFFFE00–0xFFFFFFF0。"
+        "非 TBD：CPU1 唤醒须先写 0xFFFFFFF0 再 SEV（UG585）。Tick 优先每核私有定时器（PPI ID 29）。",
     )
     add_heading(doc, "5.1 共享内存布局要点", 2)
     add_bullets(
@@ -1114,7 +1115,7 @@ def build_docx(figures: dict[str, Path]) -> Path:
 
     add_para(
         doc,
-        "修订记录：v1.0–v1.3 见 Markdown；v1.4 审查修正（对齐单位、GIC 型号、OCM 高段 64KB、TTC=SPI、magic、任务域标注、tBootMgr、MMU）。",
+        "修订记录：v1.0–v1.4 见 Markdown；v1.5 再审（IPC 避让 OCM/Boot 重叠、Ring 头分离、私有定时器、同步图文 tBootMgr）。",
         size=9,
         color=(91, 107, 124),
     )

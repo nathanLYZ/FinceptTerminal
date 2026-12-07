@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |------|------|
-| 文档版本 | 1.4 |
+| 文档版本 | 1.5 |
 | 目标平台 | Xilinx/AMD Zynq-7000（双核 Cortex-A9） |
 | RTOS | FreeRTOS（Kernel + 可选 SMP / OpenAMP） |
 | 文档类型 | 详细设计（HLD + LLD） |
@@ -200,12 +200,17 @@
 |------|--------------------|--------------------|------|------|
 | CPU0 代码/数据/堆/栈 | `0x00100000` | 64 MB | Cacheable | CPU0 |
 | CPU1 代码/数据/堆/栈 | `0x04100000` | 64 MB | Cacheable | CPU1 |
-| 共享 IPC 区 | OCM 高段 `0xFFFF0000`（窗口通常 **64 KB**）或 DDR 某段 | OCM≤64 KB；DDR 可更大 | 见下 | 双核 |
+| 共享 IPC 区 | DDR 某段（推荐）或 OCM（见下注意） | DDR：TBD；单段 OCM≤64 KB | 见下 | 双核 |
 | CPU1 启动向量约定 | `0xFFFFFFF0`（官方约定，非 TBD） | 4 B | 启动协议 | BootROM/CPU0 |
 | BootROM CPU1 WFE 区 | `0xFFFFFE00`～`0xFFFFFFF0`（官方保留） | — | 启动 | Boot |
 | 其它保留 | 按启动方案 | TBD | — | Boot / 其它 |
 
 **非 TBD（硬件/协议约定，见 UG585）：** CPU1 唤醒前须向 `0xFFFFFFF0` 写入入口地址，再执行 `SEV`；`0xFFFFFE00`～`0xFFFFFFF0` 在第二核成功启动前属保留区。
+
+**OCM 使用注意（易错点）：**
+- OCM 共 **256 KB**，可按 4×64 KB 映射到低端或高端（高端整段为 `0xFFFC0000`～`0xFFFFFFFF`）。
+- 仅把最高 64 KB 映到 `0xFFFF0000` 时，该窗口与 Boot 保留区 **`0xFFFFFE00`～`0xFFFFFFF0` 重叠**。若 IPC 放在该窗口，缓冲区必须避开保留区（例如只用到 `0xFFFFFDFF` 以下），且启动完成前不得破坏 WFE 桩与 `0xFFFFFFF0`。
+- 因此 **IPC 默认更推荐放在 DDR Non-cacheable 区**；OCM 仅作小而快的控制消息时需显式避让保留地址。
 
 ### 5.2 共享区 Cache 策略（三选一）
 
@@ -220,8 +225,8 @@
 ### 5.3 共享内存布局
 
 ```
-SharedIPC (例: 64 KB)
-├── [0x0000] Magic / Version / Heartbeat
+SharedIPC (示例布局，偏移相对 IPC 基址；基址优先选 DDR)
+├── [0x0000] Magic / Version / Heartbeat（全局头，非 RingCtrl）
 ├── [0x0040] CPU0→CPU1 环形队列控制块
 ├── [0x0080] CPU1→CPU0 环形队列控制块
 ├── [0x0100] CPU0→CPU1 数据槽位池
@@ -230,12 +235,10 @@ SharedIPC (例: 64 KB)
 └── [对齐填充]
 ```
 
-控制块字段（建议）：
+环形控制块字段（建议；**不含**全局 Magic，Magic 在 SharedIPC 头）：
 
 ```c
 typedef struct {
-    volatile uint32_t magic;      /* e.g. 0xA5F00001 */
-    volatile uint32_t version;    /* 协议版本 */
     volatile uint32_t write_idx;  /* 只由生产者写 */
     volatile uint32_t read_idx;   /* 只由消费者写 */
     volatile uint32_t elem_size;
@@ -243,6 +246,14 @@ typedef struct {
     volatile uint32_t drop_cnt;
     volatile uint32_t seq;
 } IpcRingCtrl;
+
+/* 全局头示例 */
+typedef struct {
+    volatile uint32_t magic;      /* e.g. 0xA5F00001 */
+    volatile uint32_t version;
+    volatile uint32_t heartbeat_cpu0;
+    volatile uint32_t heartbeat_cpu1;
+} IpcSharedHdr;
 ```
 
 **单写单读环形队列**：每个方向一个生产者核、一个消费者核，避免原子复杂性。
@@ -319,7 +330,8 @@ void Boot_StartCpu1(void)
 
 | 中断源 | Target | 处理核 |
 |--------|--------|--------|
-| CPU 私有定时器 / 全局定时器（常见 tick 源） | PPI（每核私有） | 本核 SysTick |
+| CPU 私有定时器（IRQ ID 29，**推荐** AMP tick） | PPI（每核各有一个） | 本核 SysTick |
+| Global Timer（IRQ ID 27） | PPI 投递到各 CPU，但计数器硬件共享 | 可用，双核需协调；官方 Zynq FreeRTOS demo 多用私有定时器 |
 | TTC（若用作 tick 或外设定时） | SPI（需设 CPU target） | 绑定到使用它的核 |
 | 以太网 | CPU0（SPI target `0x01`） | CPU0 |
 | UART0 控制台 | CPU0 | CPU0 |
@@ -349,7 +361,7 @@ ISR 中：按 GIC 流程应答/结束中断（读 ICCIAR、写 ICCEOIR 等，或
 
 ### 7.3 FreeRTOS 节拍
 
-- AMP：**每核各自**私有定时器或 TTC 通道产生 tick，互不共享调度器。
+- AMP：**每核各自** tick 源，互不共享调度器。优先 **CPU 私有定时器**（与 FreeRTOS Zynq demo 一致）；也可用独立 TTC 通道。慎用单一 Global Timer 同时服务双核。
 - `configTICK_RATE_HZ` 两镜像建议一致（如 1000），便于时间对齐与日志。
 
 ---
@@ -689,7 +701,9 @@ v1.2 起增加本附录：对关键硬件与启动事实对照 AMD/Xilinx 与 Fr
 | `0xFFFFFE00`～`0xFFFFFFF0` 启动相关保留 | 正确 | UG585 |
 | GIC 可按 CPU target 将中断路由到 CPU0 / CPU1 / 双核 | 正确 | UG585（ICDIPTR / targeting） |
 | CPU1 入口须 **32-bit 对齐** 的 ARM-32 代码 | 正确（勿写成 32 字节对齐） | UG585 Starting Code on CPU 1 |
-| OCM 总量 256 KB；高地址窗口 `0xFFFF0000` 通常为高 64 KB | 正确 | UG585 / XAPP1079 |
+| OCM 总量 256 KB，可按 64 KB 段映射高低端；`0xFFFF0000` 为最高一段 64 KB | 正确 | UG585 OCM 章节 |
+| `0xFFFFFE00`～`0xFFFFFFF0` 与高端 OCM 地址重叠，IPC 须避让 | 正确 | UG585 Starting Code on CPU 1 |
+| FreeRTOS Zynq demo 常用 CPU 私有定时器（PPI ID 29）作 tick | 正确 | FreeRTOS CORTEX_A9_Zynq demo |
 | Zynq-7000 GIC 为 MPCore 集成 GIC（GICv1 模型），不是 GIC-400 | 正确 | UG585 |
 | AMP 双镜像 + 共享内存 / 信号量式握手为官方推荐路径之一 | 正确（示例多为 bare-metal） | XAPP1079、XAPP1078 |
 | FreeRTOS SMP 存在 `configNUMBER_OF_CORES`、`configUSE_CORE_AFFINITY`、`vTaskCoreAffinitySet` | API 真实 | FreeRTOS SMP 文档 / Kernel |
@@ -763,3 +777,4 @@ v1.2 起增加本附录：对关键硬件与启动事实对照 AMD/Xilinx 与 Fr
 | 1.2 | 2026-12-07 | 附录 D：准确性说明、已核对/TBD 分项、参考文献；内存表示例标为板级 TBD |
 | 1.3 | 2026-12-07 | 修正图 5/§6：补 CPU1 WFE、强调先写 0xFFFFFFF0 再 SEV；心跳改由调度后 tBootMgr 完成；澄清 SEV≠SGI |
 | 1.4 | 2026-12-07 | 审查修正：入口为 32-bit 对齐非 32 字节；GIC 非 GIC-400；OCM 高段通常 64KB；TTC 为 SPI；magic 非法十六进制；4.1 任务域标注；tBootMgr 职责；A9 用 MMU |
+| 1.5 | 2026-12-07 | 再审：IPC 默认改推 DDR 并避让 OCM/Boot 保留重叠；RingCtrl 与全局头分离；私有定时器 vs Global Timer；同步 Word/图中 tBootMgr 文案 |
