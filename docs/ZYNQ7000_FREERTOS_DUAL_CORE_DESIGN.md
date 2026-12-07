@@ -2,11 +2,12 @@
 
 | 项目 | 内容 |
 |------|------|
-| 文档版本 | 1.0 |
+| 文档版本 | 1.1 |
 | 目标平台 | Xilinx/AMD Zynq-7000（双核 Cortex-A9） |
 | RTOS | FreeRTOS（Kernel + 可选 SMP / OpenAMP） |
 | 文档类型 | 详细设计（HLD + LLD） |
 | 状态 | 设计基线 |
+| Word 版 | [`docs/zynq7000_freertos/Zynq7000_FreeRTOS_Dual_Core_Design.docx`](./zynq7000_freertos/Zynq7000_FreeRTOS_Dual_Core_Design.docx)（含 8 张示意图） |
 
 ---
 
@@ -645,3 +646,4 @@ UBaseType_t m = vTaskCoreAffinityGet(h);
 | 版本 | 日期 | 说明 |
 |------|------|------|
 | 1.0 | 2026-12-07 | 初版：AMP 主方案 + SMP 备选，覆盖亲和、内存、启动、IPC、中断与验收 |
+| 1.1 | 2026-12-07 | 增加 Word 版与架构/启动/内存/IPC/中断等示意图 |

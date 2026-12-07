@@ -173,3 +173,4 @@ fincept-qt/docs/CRYPTO_WALLET_CONNECT.md
 !README.md
 !**/README.md
 !docs/ZYNQ7000_FREERTOS_DUAL_CORE_DESIGN.md
+!docs/zynq7000_freertos/**/*.md
