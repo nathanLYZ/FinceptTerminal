@@ -1,0 +1,647 @@
+# Zynq-7000 双核 FreeRTOS 任务亲和详细设计文档
+
+| 项目 | 内容 |
+|------|------|
+| 文档版本 | 1.0 |
+| 目标平台 | Xilinx/AMD Zynq-7000（双核 Cortex-A9） |
+| RTOS | FreeRTOS（Kernel + 可选 SMP / OpenAMP） |
+| 文档类型 | 详细设计（HLD + LLD） |
+| 状态 | 设计基线 |
+
+---
+
+## 1. 文档目的与范围
+
+### 1.1 目的
+
+在 Zynq-7000 的双核 ARM Cortex-A9（CPU0 / CPU1）上运行 FreeRTOS，并将不同实时任务**明确绑定到指定核**执行，保证：
+
+- 任务执行隔离与可预测性（亲和性 / 核专属）
+- 核间通信可靠、延迟可控
+- Cache / 内存一致性正确
+- 中断按核路由，避免抖动串扰
+- 可调试、可测试、可量产落地
+
+### 1.2 范围
+
+**包含：**
+
+- AMP / SMP 架构选型与推荐方案
+- 启动链路、内存布局、GIC 中断分配
+- 任务到核的分配策略与 API 设计
+- 核间 IPC（共享内存 + 软件触发中断 / OpenAMP）
+- Cache 一致性与临界区规则
+- 关键级接口、启动流程、测试与风险
+
+**不包含：**
+
+- PL 侧 HDL 详细设计（仅约定 AXI / IRQ 接口）
+- 具体业务算法实现
+- 板级 BSP 完整移植手册（给出关键钩子与检查项）
+
+### 1.3 术语
+
+| 术语 | 含义 |
+|------|------|
+| PS | Processing System（双 Cortex-A9 + 外设） |
+| PL | Programmable Logic（FPGA 逻辑） |
+| AMP | Asymmetric Multi-Processing，每核独立 OS/镜像 |
+| SMP | Symmetric Multi-Processing，单内核跨多核调度 |
+| Affinity | 任务绑定到指定 CPU 集合 |
+| SCU | Snoop Control Unit，A9 硬件一致性单元 |
+| GIC | Generic Interrupt Controller（Zynq 为 GIC-400 兼容） |
+| OpenAMP | 开源 AMP 框架（RPMsg / remoteproc 风格） |
+| OCM | On-Chip Memory（256 KB） |
+| FSBL | First Stage Boot Loader |
+
+---
+
+## 2. 需求与约束
+
+### 2.1 功能需求
+
+| ID | 需求 | 优先级 |
+|----|------|--------|
+| FR-01 | 支持双核同时运行 FreeRTOS 任务 | 必须 |
+| FR-02 | 可将指定任务固定到 CPU0 或 CPU1 | 必须 |
+| FR-03 | 核间可传递消息/共享缓冲区，有通知机制 | 必须 |
+| FR-04 | 外设中断可绑定到指定核处理 | 必须 |
+| FR-05 | 启动后 CPU1 可被 CPU0 可控地拉起 | 必须 |
+| FR-06 | 提供核亲和配置表（编译期或运行期） | 应当 |
+| FR-07 | 关键任务可用周期统计 / 运行核号查询 | 应当 |
+
+### 2.2 非功能需求
+
+| ID | 需求 | 目标 |
+|----|------|------|
+| NFR-01 | 硬实时任务抖动 | 绑定核后周期抖动可控（板级标定） |
+| NFR-02 | 核间通知延迟 | 典型 < 数十 µs（共享内存 + SGI） |
+| NFR-03 | 内存隔离 | AMP：镜像与堆互不覆盖；共享区显式声明 |
+| NFR-04 | 安全启动可选 | FSBL 验签后加载（若产品要求） |
+
+### 2.3 硬件约束
+
+- Zynq-7000 PS：2× Cortex-A9（可至 667/766/866 MHz，视器件）
+- 每核私有：L1 I/D Cache；共享：L2（可选开启）、SCU、DDR、OCM
+- 中断：SPI / PPI / SGI；CPU 目标掩码决定路由核
+- CPU1 默认由 CPU0 通过 `0xFFFFFFF0` 启动向量 + SEV 唤醒（Xilinx 启动约定）
+
+---
+
+## 3. 总体架构选型
+
+### 3.1 两种可行路线
+
+```
+┌──────────────────────── AMP（推荐基线）────────────────────────┐
+│  CPU0: FreeRTOS Image A          CPU1: FreeRTOS Image B       │
+│  独立调度器 / 独立堆               独立调度器 / 独立堆            │
+│  任务集 A（亲和=本核）             任务集 B（亲和=本核）          │
+│                         ▲                                     │
+│                         │ 共享内存 + SGI / OpenAMP RPMsg       │
+└───────────────────────────────────────────────────────────────┘
+
+┌──────────────────────── SMP（可选增强）────────────────────────┐
+│              单一 FreeRTOS SMP 内核（双核）                     │
+│   TaskX affinity=CPU0     TaskY affinity=CPU1                 │
+│   vTaskCoreAffinitySet() / 创建时指定 core mask                 │
+└───────────────────────────────────────────────────────────────┘
+```
+
+### 3.2 对比与决策
+
+| 维度 | AMP | SMP |
+|------|-----|-----|
+| Zynq 生态成熟度 | 高（Xilinx 示例多） | 中（需 SMP 端口与充分验证） |
+| “任务到不同核”语义 | 自然：任务只在本镜像创建 | 显式 affinity API |
+| 故障隔离 | 强（一核异常可不拖死另一核镜像） | 弱（共享内核状态） |
+| 资源开销 | 双份内核 + 双堆 | 单内核，开销更小 |
+| IPC | 必须显式设计 | 可用队列/信号量（跨核需 SMP 安全） |
+| 推荐场景 | 工业控制、确定性强、量产稳妥 | 负载均衡、统一任务模型 |
+
+**本设计默认采用 AMP 作为主方案**，同时在附录给出 SMP 亲和实现要点，便于后续演进。
+
+**决策理由：**
+
+1. Zynq FreeRTOS 官方/参考工程长期以单核镜像为主，AMP + OpenAMP 路径最稳。
+2. “不同任务分配到不同核”在 AMP 下通过**任务归属镜像**实现，语义清晰、认证友好。
+3. 可通过共享内存协议把“逻辑上的一个系统”粘合起来，不影响实时边界。
+
+---
+
+## 4. 系统架构设计
+
+### 4.1 逻辑视图（AMP）
+
+```
+                 ┌──────────────────────────────────────┐
+                 │              应用层                   │
+                 │  CtrlTasks(CPU0) │  AcqTasks(CPU1)   │
+                 └────────┬─────────┴─────────┬─────────┘
+                          │                   │
+                 ┌────────▼─────────┐ ┌───────▼─────────┐
+                 │ FreeRTOS @ CPU0  │ │ FreeRTOS @ CPU1 │
+                 │ 调度 / 队列 / 堆  │ │ 调度 / 队列 / 堆  │
+                 └────────┬─────────┘ └───────┬─────────┘
+                          │   IPC Stub        │
+                          └─────────┬─────────┘
+                                    │
+                 ┌──────────────────▼──────────────────┐
+                 │ Shared Memory Region + Mailbox/SGI  │
+                 │ (OCM 或 DDR Non-cache / 受管 cache)  │
+                 └──────────────────┬──────────────────┘
+                                    │
+                 ┌──────────────────▼──────────────────┐
+                 │ PS 外设 / GIC / PL AXI-IRQ / DMA     │
+                 └─────────────────────────────────────┘
+```
+
+### 4.2 任务到核的分配原则
+
+| 任务类型 | 建议核 | 原因 |
+|----------|--------|------|
+| 系统管理、日志、网络、文件系统、UI 代理 | CPU0 | 靠近启动核与复杂外设驱动 |
+| 高速采样、电机/闭环控制、确定性周期任务 | CPU1 | 减少与管理任务抢占冲突 |
+| PL DMA 完成回调密集任务 | 与 DMA IRQ 同核 | 降低跨核中断迁移成本 |
+| 低频监控 | 任一核，优先 CPU0 | 不占用控制核预算 |
+
+**硬规则：**
+
+1. 同一共享资源的主要访问者尽量同核；跨核访问必须走 IPC 或受管共享区。
+2. 硬实时任务禁止与同核上不可界优先级的阻塞 I/O 混跑（或提高实时任务优先级并限时）。
+3. 中断服务程序（ISR）只做最小工作，重活投递到**同核**任务。
+
+### 4.3 示例任务亲和表
+
+| 任务名 | 核 | 优先级 | 周期 | 栈 | 说明 |
+|--------|----|--------|------|-----|------|
+| `tBootMgr` | CPU0 | 4 | — | 1 KB | 拉起 CPU1、健康检查 |
+| `tNetSvc` | CPU0 | 3 | 事件 | 4 KB | lwIP / 通信 |
+| `tLogger` | CPU0 | 2 | 100 ms | 2 KB | 日志落盘/串口 |
+| `tIpcRx0` | CPU0 | 5 | 事件 | 2 KB | 收 CPU1 消息 |
+| `tCtrlLoop` | CPU1 | 6 | 1 ms | 2 KB | 控制闭环 |
+| `tAdcProc` | CPU1 | 5 | 事件 | 2 KB | 采样处理 |
+| `tIpcRx1` | CPU1 | 5 | 事件 | 2 KB | 收 CPU0 消息 |
+| `tWatchdogPet` | CPU1 | 7 | 10 ms | 1 KB | 喂狗（示例） |
+
+> 优先级数值按 FreeRTOS 约定：数字越大优先级越高（若使用 `configMAX_PRIORITIES` 标准配置）。
+
+---
+
+## 5. 内存与链接设计
+
+### 5.1 推荐地址划分（DDR 512 MB 示例，可按板卡裁剪）
+
+| 区域 | 基址（示例） | 大小 | 属性 | 归属 |
+|------|--------------|------|------|------|
+| CPU0 代码/数据/堆/栈 | `0x00100000` | 64 MB | Cacheable | CPU0 |
+| CPU1 代码/数据/堆/栈 | `0x04100000` | 64 MB | Cacheable | CPU1 |
+| 共享 IPC 区 | `0xFFFF0000`（OCM 高段）或 DDR `0x08000000` | 64–256 KB | 见下 | 双核 |
+| CPU1 启动桩 / 向量 | `0xFFFFFF00` 相关 / 约定入口 | — | — | 启动 |
+| 保留给 Linux/FSBL 等 | 低端 `0x00000000` 一带 | 按启动方案 | — | Boot |
+
+> 实际地址必须与 FSBL、`lscript.ld`、MMU 表、Vivado Address Editor 一致。上表为设计模板。
+
+### 5.2 共享区 Cache 策略（三选一）
+
+| 策略 | 做法 | 适用 |
+|------|------|------|
+| A. Non-cacheable 共享区 | MMU 将 IPC 区标为 Device/Strongly-ordered 或 Non-cacheable | 实现简单，延迟略高 |
+| B. Cacheable + 软件维护 | 读写前后 `Xil_DCacheFlush/InvalidateRange` | 吞吐要求高 |
+| C. OCM + 明确映射 | 小消息走 OCM，大数据走 DDR+DMA | 控制面/数据面分离 |
+
+**本设计默认：策略 A（小控制消息）+ 大数据走 DMA/PL。**
+
+### 5.3 共享内存布局
+
+```
+SharedIPC (例: 64 KB)
+├── [0x0000] Magic / Version / Heartbeat
+├── [0x0040] CPU0→CPU1 环形队列控制块
+├── [0x0080] CPU1→CPU0 环形队列控制块
+├── [0x0100] CPU0→CPU1 数据槽位池
+├── [0x2100] CPU1→CPU0 数据槽位池
+├── [0x4100] 状态位图 / 错误码
+└── [对齐填充]
+```
+
+控制块字段（建议）：
+
+```c
+typedef struct {
+    volatile uint32_t magic;      /* 0xA5F00T00 */
+    volatile uint32_t version;    /* 协议版本 */
+    volatile uint32_t write_idx;  /* 只由生产者写 */
+    volatile uint32_t read_idx;   /* 只由消费者写 */
+    volatile uint32_t elem_size;
+    volatile uint32_t capacity;
+    volatile uint32_t drop_cnt;
+    volatile uint32_t seq;
+} IpcRingCtrl;
+```
+
+**单写单读环形队列**：每个方向一个生产者核、一个消费者核，避免原子复杂性。
+
+---
+
+## 6. 启动与核拉起流程
+
+### 6.1 启动序列
+
+```
+Power On
+  → BootROM
+  → FSBL（初始化 DDR、MMU 基础、加载镜像）
+  → CPU0 进入 FreeRTOS Image A
+       1) 硬件初始化（UART、GIC 基础、定时器）
+       2) 清零/初始化 SharedIPC
+       3) 创建本核任务（含 IPC、管理任务）
+       4) 将 CPU1 入口地址写入 0xFFFFFFF0
+       5) 发 SEV / 软件中断唤醒 CPU1
+       6) vTaskStartScheduler()
+  → CPU1 从约定入口运行 FreeRTOS Image B
+       1) 本核 MMU/Cache/GIC 目标配置
+       2) 等待 SharedIPC.magic 就绪
+       3) 创建本核任务
+       4) vTaskStartScheduler()
+```
+
+### 6.2 CPU1 唤醒伪代码（CPU0 侧）
+
+```c
+#define CPU1_START_ADDR   0xFFFFFFF0U
+#define CPU1_ENTRY        0x04100000U   /* 与链接脚本一致 */
+
+void Boot_StartCpu1(void)
+{
+    /* 确保 CPU1 镜像已在 DDR 就位（FSBL 或 CPU0 拷贝） */
+    Xil_Out32(CPU1_START_ADDR, CPU1_ENTRY);
+    dsb();
+    sev();   /* 事件唤醒 */
+}
+```
+
+### 6.3 就绪握手
+
+1. CPU0 写 `SharedIPC.magic = IPC_MAGIC`，`version = IPC_VER`。
+2. CPU1 轮询 magic（带超时），成功后写 `heartbeat_cpu1`。
+3. CPU0 的 `tBootMgr` 确认双边心跳后再使能跨核业务流量。
+
+---
+
+## 7. 中断与核绑定
+
+### 7.1 GIC 目标配置
+
+每个 SPI 中断可设置 CPU target mask：
+
+- `0x01` → 仅 CPU0
+- `0x02` → 仅 CPU1
+- `0x03` → 双核（一般不推荐给实时外设）
+
+**原则：** 外设 IRQ 绑到负责该外设任务的核。
+
+| 中断源 | Target | 处理核 |
+|--------|--------|--------|
+| TTC / 私有定时器（调度节拍） | 各核 PPI | 本核 SysTick |
+| 以太网 | CPU0 | CPU0 |
+| UART0 控制台 | CPU0 | CPU0 |
+| PL IRQ_F2P[0] 采样完成 | CPU1 | CPU1 |
+| SGI 15（IPC 门铃） | 对端核 | 对端 `tIpcRx*` |
+
+### 7.2 核间门铃（SGI）
+
+使用 Software Generated Interrupt 通知对端：
+
+```c
+/* 向 CPU1 发 SGI#15 */
+void Ipc_RingDoorbellToCpu1(void)
+{
+    /* ICDSGIR: SGIID=15, target list filter=0, CPU target list=0x2 */
+    Xil_Out32(GIC_ICDSGIR, (15U) | (0x2U << 16));
+}
+```
+
+ISR 中：清中断 → `xSemaphoreGiveFromISR` / `vTaskNotifyGiveFromISR` → 任务读环形队列。
+
+### 7.3 FreeRTOS 节拍
+
+- AMP：**每核各自**私有定时器或 TTC 通道产生 tick，互不共享调度器。
+- `configTICK_RATE_HZ` 两镜像建议一致（如 1000），便于时间对齐与日志。
+
+---
+
+## 8. 软件模块详细设计
+
+### 8.1 模块分解
+
+| 模块 | 位置 | 职责 |
+|------|------|------|
+| `boot_cpu0` / `boot_cpu1` | 各镜像 | 启动、握手、拉核 |
+| `board_init` | 各镜像 | 时钟、UART、Cache、MMU |
+| `gic_route` | 各镜像 | 中断优先级与 CPU target |
+| `ipc_shm` | 双核共用头文件 | 环形队列、协议、门铃 |
+| `task_table` | 各镜像 | 本核任务创建表 |
+| `affinity_cfg` | 配置头 | 逻辑任务→核映射（文档化 + 编译检查） |
+| `health` | 双核 | 心跳、越界检测、死锁探针 |
+
+### 8.2 任务创建接口（AMP）
+
+AMP 下“亲和”通过**只在目标核镜像中创建该任务**实现：
+
+```c
+/* affinity_cfg.h —— 逻辑配置，防止误创建到错误镜像 */
+typedef enum { CORE_CPU0 = 0, CORE_CPU1 = 1 } CoreId;
+
+typedef struct {
+    const char *name;
+    CoreId      core;
+    UBaseType_t prio;
+    uint16_t    stack_words;
+    void      (*entry)(void *);
+} TaskDesc;
+
+#if defined(BUILD_FOR_CPU0)
+#  define THIS_CORE CORE_CPU0
+#elif defined(BUILD_FOR_CPU1)
+#  define THIS_CORE CORE_CPU1
+#else
+#  error "Define BUILD_FOR_CPU0 or BUILD_FOR_CPU1"
+#endif
+
+static inline BaseType_t Task_CreateIfLocal(const TaskDesc *d)
+{
+    if (d->core != THIS_CORE) {
+        return pdPASS; /* 非本核：跳过 */
+    }
+    return xTaskCreate(d->entry, d->name, d->stack_words,
+                       NULL, d->prio, NULL);
+}
+```
+
+统一任务表（两镜像链接同一张表，运行时过滤）：
+
+```c
+static const TaskDesc kTasks[] = {
+    { "tBootMgr",  CORE_CPU0, 4, 256, BootMgrTask },
+    { "tNetSvc",   CORE_CPU0, 3, 1024, NetSvcTask },
+    { "tCtrlLoop", CORE_CPU1, 6, 512, CtrlLoopTask },
+    { "tAdcProc",  CORE_CPU1, 5, 512, AdcProcTask },
+    /* ... */
+};
+```
+
+### 8.3 IPC API
+
+```c
+typedef enum {
+    IPC_MSG_HEARTBEAT = 1,
+    IPC_MSG_SETPOINT  = 2,
+    IPC_MSG_TELEMETRY = 3,
+    IPC_MSG_FAULT     = 4
+} IpcMsgType;
+
+typedef struct {
+    uint16_t type;
+    uint16_t len;
+    uint32_t seq;
+    uint8_t  payload[56]; /* 固定槽，避免动态分配 */
+} IpcMsg;
+
+BaseType_t Ipc_Send(CoreId to, const IpcMsg *msg, TickType_t timeout);
+BaseType_t Ipc_Recv(IpcMsg *msg, TickType_t timeout); /* 本核接收任务调用 */
+```
+
+发送路径：
+
+1. 在对应方向 ring 取空槽（满则按策略丢弃或阻塞等待）。
+2. `memcpy` 到共享槽；必要时 D-Cache flush（若 cacheable）。
+3. 更新 `write_idx`；`dsb`；发 SGI 门铃。
+
+接收路径：
+
+1. 任务被通知唤醒。
+2. 读 `read_idx != write_idx` 的槽；invalidate（若需要）。
+3. 拷到本地；推进 `read_idx`；处理消息。
+
+### 8.4 同步与一致性规则
+
+1. **禁止**跨核直接操作对端 FreeRTOS 对象（Queue/Semaphore/TaskHandle）。
+2. 共享区除 ring 索引外的业务字段，遵循单写者原则或加**硬件自旋锁**（慎用，避免优先级反转）。
+3. 跨核临界数据使用 `volatile` + 内存屏障（`dmb`/`dsb`）。
+4. 若使用自旋锁，持锁时间必须极短，且禁止持锁时关调度过久。
+
+---
+
+## 9. SMP 方案设计（备选）
+
+当选择单一 FreeRTOS SMP 内核时：
+
+### 9.1 关键配置
+
+```c
+#define configNUMBER_OF_CORES                2
+#define configUSE_CORE_AFFINITY              1
+#define configRUN_MULTIPLE_PRIORITIES        1
+#define configUSE_TASK_PREEMPTION_DISABLE    1  /* 按端口支持情况 */
+```
+
+### 9.2 任务绑定 API
+
+```c
+#if ( configUSE_CORE_AFFINITY == 1 )
+    UBaseType_t mask = (1U << 1); /* 仅 CPU1 */
+    vTaskCoreAffinitySet(taskHandle, mask);
+#endif
+```
+
+或在创建时（若端口提供扩展创建 API）指定 mask。
+
+### 9.3 SMP 额外要求
+
+- 端口需实现：核间调度 IPI、自旋锁、逐核 tick 或协调 tick。
+- 所有驱动 ISR 与任务访问共享驱动状态必须 SMP 安全。
+- Zynq 上需验证 SCU 开启、外设寄存器访问互斥。
+- 建议先在 AMP 落地业务，再评估迁移 SMP。
+
+---
+
+## 10. 与 PL / 驱动的交界
+
+| 接口 | 约定 |
+|------|------|
+| AXI-MM | CPU1 控制回路读写寄存器；地址在 MPU/MMU 可访问区 |
+| IRQ_F2P | 绑定到 CPU1；ISR 通知 `tAdcProc` |
+| DMA | 描述符放 Non-cache 或严格 cache 维护；完成中断与处理任务同核 |
+| 看门狗 | 建议由硬实时核（CPU1）周期喂狗；CPU0 异常不得阻塞喂狗路径 |
+
+---
+
+## 11. FreeRTOS 配置要点（每镜像）
+
+```c
+#define configCPU_CLOCK_HZ              /* 与实际 PS 时钟一致 */
+#define configTICK_RATE_HZ              1000
+#define configMAX_PRIORITIES            8
+#define configMINIMAL_STACK_SIZE        256
+#define configTOTAL_HEAP_SIZE           (256 * 1024)  /* 按核负载调整 */
+#define configUSE_MUTEXES               1
+#define configUSE_TIMERS                1
+#define configCHECK_FOR_STACK_OVERFLOW  2
+#define configUSE_MALLOC_FAILED_HOOK    1
+#define configASSERT(x)                 /* 失败停机并打印核号 */
+```
+
+AMP 下两镜像可使用不同 `configTOTAL_HEAP_SIZE`（CPU1 控制核可更小更确定）。
+
+---
+
+## 12. 可观测性与调试
+
+| 手段 | 用途 |
+|------|------|
+| UART0 / UART1 分核日志 | 前缀打印 `[CPU0]` / `[CPU1]` |
+| 共享区心跳字段 | 互监存活 |
+| GPIO 翻转测周期 | 示波器测 `tCtrlLoop` 抖动 |
+| FreeRTOS+Trace / SystemView | 单核追踪；AMP 需双实例或自定义事件 |
+| XSDB / JTAG 双核 attach | 断点、寄存器、MMU |
+| 运行时 `uxTaskGetSystemState` | 栈高水位 |
+
+**断言宏建议携带核 ID：**
+
+```c
+#define configASSERT(x) do { \
+    if ((x) == 0) { \
+        LogPanic("ASSERT CPU%u %s:%d", GetCpuId(), __FILE__, __LINE__); \
+        taskDISABLE_INTERRUPTS(); for(;;){} \
+    } \
+} while(0)
+```
+
+---
+
+## 13. 测试计划
+
+### 13.1 单元 / 模块
+
+| 用例 | 期望 |
+|------|------|
+| Ring 单写单读 10^6 次 | 无丢失（非满载）或 drop_cnt 符合策略 |
+| SGI 门铃延迟 | 统计 P50/P99 |
+| 错误核创建过滤 | CPU0 镜像不出现 CPU1 专属任务名 |
+
+### 13.2 集成
+
+| 用例 | 期望 |
+|------|------|
+| 冷启动握手 | CPU1 在超时前就绪 |
+| 控制环 1 ms | 抖动在指标内；CPU0 网络洪泛时 CPU1 抖动不明显 |
+| 中断风暴 | 绑核后对端核 CPU 占用不升高 |
+| Cache 错误注入 | 故意漏 flush 能被测试抓到；正式路径无脏读 |
+
+### 13.3 长时间
+
+- 12–72 h soak：心跳、drop_cnt、栈高水位、堆剩余。
+
+---
+
+## 14. 风险与对策
+
+| 风险 | 影响 | 对策 |
+|------|------|------|
+| 共享区 Cache 一致性错误 | 偶发数据错乱 | 默认 Non-cache IPC；评审所有共享指针 |
+| CPU1 未正确唤醒 | 系统半残 | 启动超时告警；UART 打印入口地址 |
+| 中断误绑双核 | 双处理/丢中断 | 启动时 dump GIC target 表 |
+| 跨核直接碰 FreeRTOS 对象 | HardFault/死锁 | 代码规范 + Code Review 清单 |
+| 链接脚本重叠 | 静默踩内存 | CI 检查 map 文件区间不相交 |
+| SMP 端口不成熟 | 难查竞态 | 量产优先 AMP |
+
+---
+
+## 15. 实现里程碑
+
+| 阶段 | 交付物 |
+|------|--------|
+| M1 | 双镜像空工程可分别在 CPU0/CPU1 跑 blink + UART |
+| M2 | SharedIPC + SGI 互通；心跳跑通 |
+| M3 | 任务表按核创建；示例控制任务在 CPU1 |
+| M4 | 外设 IRQ 绑核；抖动与占用测量报告 |
+| M5 | 健康监控、看门狗、掉电/复位策略 |
+| M6 | （可选）评估 SMP 原型与亲和 API |
+
+---
+
+## 16. 目录结构建议
+
+```
+fw/
+  common/
+    include/affinity_cfg.h
+    include/ipc_shm.h
+    src/ipc_shm.c
+  cpu0/
+    src/main_cpu0.c
+    src/tasks_cpu0.c
+    lscript_cpu0.ld
+    FreeRTOSConfig.h
+  cpu1/
+    src/main_cpu1.c
+    src/tasks_cpu1.c
+    lscript_cpu1.ld
+    FreeRTOSConfig.h
+  docs/
+    ZYNQ7000_FREERTOS_DUAL_CORE_DESIGN.md  /* 本文档 */
+```
+
+---
+
+## 17. 验收标准
+
+1. 上电后 CPU0/CPU1 均进入 FreeRTOS 调度，串口可见分核日志。
+2. 任务列表与第 4.3 节映射一致：CPU1 上可查询到控制类任务，CPU0 上为管理类任务。
+3. 核间消息往返成功，连续运行无协议魔数破坏。
+4. 指定 PL/外设中断仅在目标核响应（GIC 与 ISR 计数验证）。
+5. 在 CPU0 人为制造负载时，CPU1 周期任务抖动仍满足项目指标。
+
+---
+
+## 附录 A：OpenAMP 可选集成
+
+若希望标准化 RPMsg：
+
+- CPU0 作 master，CPU1 作 remote（或相反，按 Xilinx 示例）。
+- 使用 `libmetal` + `open-amp`，virtio 描述符放在共享区。
+- 仍建议保留“任务只在本核创建”的亲和模型；RPMsg 仅替换第 8.3 节自定义 IPC。
+
+## 附录 B：SMP 亲和速查
+
+```c
+TaskHandle_t h;
+xTaskCreate(CtrlLoopTask, "tCtrl", 512, NULL, 6, &h);
+vTaskCoreAffinitySet(h, (1u << 1)); /* 钉死在 core1 */
+```
+
+查询：
+
+```c
+UBaseType_t m = vTaskCoreAffinityGet(h);
+```
+
+## 附录 C：评审检查清单
+
+- [ ] 双镜像链接区间无重叠
+- [ ] IPC 区 MMU 属性已确认
+- [ ] 每核 tick 源独立且频率正确
+- [ ] 所有 SPI 的 CPU target 已表固化
+- [ ] 无跨核 FreeRTOS API 对象共享
+- [ ] CPU1 启动地址与入口一致
+- [ ] 栈溢出钩子与 malloc 失败钩子已启用
+- [ ] 双核心跳与超时复位策略已定义
+
+---
+
+## 修订记录
+
+| 版本 | 日期 | 说明 |
+|------|------|------|
+| 1.0 | 2026-12-07 | 初版：AMP 主方案 + SMP 备选，覆盖亲和、内存、启动、IPC、中断与验收 |
