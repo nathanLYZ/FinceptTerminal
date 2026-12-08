@@ -18,4 +18,7 @@ python3 docs/zynq7000_freertos/generate_docx.py
 
 见 `smp_lab/README.md`、`smp_lab/SDK_2017_4.md`、`smp_lab/CHECKLIST_S1.md`。
 
-若工具链是 **Vivado/SDK 2017.4**：自带 FreeRTOS 9.x **无 SMP**；建议先 AMP 双核，SMP 需手动换新 Kernel + port。
+若工具链是 **Vivado/SDK 2017.4**：自带 FreeRTOS 9.x **无 SMP**；建议先 AMP 双核。
+
+- **路线 A 逐步手册：** [`AMP_SDK_2017_4_STEPS.md`](./AMP_SDK_2017_4_STEPS.md)
+- SMP 约束说明：`smp_lab/SDK_2017_4.md`

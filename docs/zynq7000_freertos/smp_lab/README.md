@@ -35,7 +35,8 @@ smp_lab/
 
 ### A. 先 AMP（推荐立刻做）
 
-用 SDK 建两个 FreeRTOS/裸机应用（`ps7_cortexa9_0` / `_1`），按设计文档 AMP 章分区 DDR、拉核、IPC。  
+逐步手册：[`../AMP_SDK_2017_4_STEPS.md`](../AMP_SDK_2017_4_STEPS.md)  
+用 SDK 建两个 FreeRTOS 应用（`ps7_cortexa9_0` / `_1`），分区 DDR、拉核、再 IPC。  
 **不依赖本目录 SMP 骨架。**
 
 ### B. 坚持 SMP（本目录）
