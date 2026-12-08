@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |------|------|
-| 文档版本 | 1.5 |
+| 文档版本 | 1.6 |
 | 目标平台 | Xilinx/AMD Zynq-7000（双核 Cortex-A9） |
 | RTOS | FreeRTOS（Kernel + 可选 SMP / OpenAMP） |
 | 文档类型 | 详细设计（HLD + LLD） |
@@ -121,13 +121,14 @@
 | IPC | 必须显式设计 | 可用队列/信号量（跨核需 SMP 安全） |
 | 推荐场景 | 工业控制、确定性强、量产稳妥 | 负载均衡、统一任务模型 |
 
-**本设计默认采用 AMP 作为主方案**，同时在附录给出 SMP 亲和实现要点，便于后续演进。
+**量产稳妥默认：AMP。**  
+**若目标是「统一任务模型 + 试验负载均衡」：走 SMP 试验线（见第 9 章），与 AMP 基线并行，不互相替代。**
 
 **决策理由：**
 
-1. Zynq FreeRTOS 官方/参考工程长期以单核镜像为主，AMP + OpenAMP 路径最稳。
-2. “不同任务分配到不同核”在 AMP 下通过**任务归属镜像**实现，语义清晰、认证友好。
-3. 可通过共享内存协议把“逻辑上的一个系统”粘合起来，不影响实时边界。
+1. Zynq FreeRTOS 官方/参考工程长期以单核镜像为主，AMP + OpenAMP 路径最稳，适合量产。
+2. SMP 提供单一内核、统一 Queue/任务 API，便于负载均衡与亲和策略实验；但官方 CA9/Zynq port 多为单核，需补 SMP port。
+3. 推荐：**AMP 保交付，SMP 做试验仓**；试验结论成熟后再评估是否迁量产。
 
 ---
 
@@ -468,36 +469,186 @@ BaseType_t Ipc_Recv(IpcMsg *msg, TickType_t timeout); /* 本核接收任务调�
 
 ---
 
-## 9. SMP 方案设计（备选）
+## 9. SMP 实现指南（统一任务模型 · 负载均衡试验）
 
-当选择单一 FreeRTOS SMP 内核时：
+> **目标读者：** 需要「一套任务/队列模型、可做负载均衡实验」的团队。  
+> **现实约束：** Xilinx/Vitis 自带 FreeRTOS 与主线 `ARM_CA9` port 基本是**单核**；SMP 要 Kernel SMP + **改造/引入 Zynq SMP port**。社区有试验端口与论文实现，**不能默认开箱即用**。
 
-### 9.1 关键配置
+### 9.1 目标与非目标
+
+| 要做 | 不做（本阶段） |
+|------|----------------|
+| 单一 ELF / 单一 FreeRTOS 内核调度双核 | 立刻替代 AMP 量产基线 |
+| 统一 `xTaskCreate` / Queue / Semaphore | 假设所有现有驱动已 SMP 安全 |
+| 用 affinity 做钉核 vs 漂移对比实验 | 未测 port 就上产品 |
+| 采集每核占用、迁移、抖动数据 | 跨核直接乱摸外设寄存器 |
+
+### 9.2 软件基线
+
+1. FreeRTOS Kernel（主线已含 SMP，使用 `configNUMBER_OF_CORES`）。
+2. 以现有 Zynq CA9 单核 port 为起点扩展，或跟踪社区 Zynq7000 SMP port/demo。
+3. 参考：[FreeRTOS SMP.md](https://github.com/FreeRTOS/FreeRTOS-SMP-Demos/blob/main/SMP.md)、论坛 *Working on Zynq SMP Port*、Community-Supported Demos 中 Zynq7000 SMP 相关 PR。
+
+### 9.3 关键配置
 
 ```c
 #define configNUMBER_OF_CORES                2
 #define configUSE_CORE_AFFINITY              1
-#define configRUN_MULTIPLE_PRIORITIES        1
-#define configUSE_TASK_PREEMPTION_DISABLE    1  /* 按端口支持情况 */
+#define configRUN_MULTIPLE_PRIORITIES        1  /* 试验负载均衡时常开；要严格优先级语义可改 0 */
+#define configUSE_TASK_PREEMPTION_DISABLE    1  /* 可选：单任务临时钉住不迁移 */
+#define configTICK_RATE_HZ                   1000
+/* 可选 */
+#define configTIMER_SERVICE_TASK_CORE_AFFINITY  (1u << 0)  /* Timer 任务钉 CPU0 */
+#define configIDLE_AFFINITY                  1             /* IdleN 钉在 core N */
 ```
 
-### 9.2 任务绑定 API
+说明：
+- `configRUN_MULTIPLE_PRIORITIES = 1`：高低优先级可同时在两核跑，**更适合看并行加速**。
+- `= 0`：更接近单核“有更高优先级就绪则低优先级不跑”的语义，并行度可能下降。
+
+### 9.4 硬件与 MMU（与 AMP 最大差别）
+
+| 项 | 要求 |
+|----|------|
+| 镜像 | **一个** ELF，两核执行同一套代码/数据 |
+| SCU | 必须开启，保证 L1 D-Cache 一致性 |
+| DDR | Normal **Shareable**（可 cache） |
+| 外设 | Device / Strongly-ordered；访问加锁或亲和到单核 |
+| 堆 | **一份** `configTOTAL_HEAP_SIZE`（所有核共享） |
+| 栈 | 每核独立 IRQ/SVC/SYS 栈；每任务仍自有任务栈 |
+
+### 9.5 双核启动（SMP 单镜像）
+
+仍遵守 UG585：写 `0xFFFFFFF0` → DSB → SEV。差异是 CPU1 入口落在**同一镜像**的 secondary 入口，而不是第二份 Image B。
+
+```
+CPU0 main:
+  1) 开 MMU/SCU，建共享页表
+  2) 初始化 GIC distributor + CPU0 interface
+  3) 初始化堆、创建全部任务（可先设 affinity）
+  4) 写 secondary_entry → 0xFFFFFFF0；DSB；SEV
+  5) vTaskStartScheduler()          /* port 内启动本核调度 */
+
+CPU1 secondary_entry:
+  1) 启用本核 MMU（共享页表）/ 本核 GIC CPU interface
+  2) 安装本核私有定时器 tick（推荐 PPI ID 29）
+  3) 同步屏障：通知 CPU0 “CPU1 ready”
+  4) 进入 port 的 secondary 调度循环（等价于在本核 start scheduler）
+```
+
+伪代码骨架：
 
 ```c
-#if ( configUSE_CORE_AFFINITY == 1 )
-    UBaseType_t mask = (1U << 1); /* 仅 CPU1 */
-    vTaskCoreAffinitySet(taskHandle, mask);
-#endif
+/* CPU0 */
+void main(void)
+{
+    Board_InitMmuScuShareable();
+    Board_InitGicDistributor();
+    Board_InitGicCpuInterface(/* cpu0 */);
+    Application_CreateAllTasks();   /* 统一任务模型：全部在此创建 */
+    Boot_StartCpu1((uint32_t)prvSecondaryCoreEntry);
+    vTaskStartScheduler();
+}
+
+/* CPU1 */
+void prvSecondaryCoreEntry(void)
+{
+    Board_InitGicCpuInterface(/* cpu1 */);
+    Board_SetupPrivateTick(/* cpu1 */);
+    /* port 提供的 secondary 启动，名称因移植而异 */
+    xPortStartSchedulerOnCore(/* core1 */);
+}
 ```
 
-或在创建时（若端口提供扩展创建 API）指定 mask。
+二次拉起仍参考 **AR#53828**。
 
-### 9.3 SMP 额外要求
+### 9.6 Port 检查清单（没有则不算 SMP）
 
-- 端口需实现：核间调度 IPI、自旋锁、逐核 tick 或协调 tick。
-- 所有驱动 ISR 与任务访问共享驱动状态必须 SMP 安全。
-- Zynq 上需验证 SCU 开启、外设寄存器访问互斥。
-- 建议先在 AMP 落地业务，再评估迁移 SMP。
+- [ ] `portGET_CORE_ID()`
+- [ ] 调度器临界区对双核正确（自旋锁，而非只关本核中断）
+- [ ] Yield **IPI/SGI**：一核 `taskYIELD` 能踢醒另一核重调度
+- [ ] 每核 tick（优先私有定时器）或已验证的协调 tick
+- [ ] 每核异常向量/栈切换正确
+- [ ] `vTaskCoreAffinitySet/Get` 与就绪队列按核选择逻辑可用
+- [ ] FPU（若用）：按核上下文保存，避免漂核丢浮点状态
+
+### 9.7 统一任务模型怎么写
+
+SMP 下**不要**再按镜像拆 `BUILD_FOR_CPU0/1` 过滤创建。所有任务在 CPU0 上 `xTaskCreate`，再用 affinity 表达放置策略：
+
+```c
+TaskHandle_t hCtrl, hNet, hWorkerA, hWorkerB;
+
+void Application_CreateAllTasks(void)
+{
+    xTaskCreate(CtrlLoopTask, "ctrl", 512,  NULL, 6, &hCtrl);
+    xTaskCreate(NetSvcTask,   "net",  1024, NULL, 3, &hNet);
+    xTaskCreate(WorkerTask,   "wa",   512,  NULL, 4, &hWorkerA);
+    xTaskCreate(WorkerTask,   "wb",   512,  NULL, 4, &hWorkerB);
+
+    /* 硬实时：钉核，不参与均衡 */
+    vTaskCoreAffinitySet(hCtrl, (1u << 1));
+    /* 管理面：钉 CPU0 */
+    vTaskCoreAffinitySet(hNet,  (1u << 0));
+    /* 可均衡工人：两核都可跑 */
+    vTaskCoreAffinitySet(hWorkerA, (1u << 0) | (1u << 1));
+    vTaskCoreAffinitySet(hWorkerB, (1u << 0) | (1u << 1));
+}
+```
+
+跨核同步直接用 FreeRTOS 原语（Queue/Semaphore/EventGroup），**无需** AMP 那套 SharedIPC 协议；但仍须保证驱动与 ISR 路径 SMP 安全。
+
+### 9.8 负载均衡试验设计
+
+#### 策略矩阵（建议按周轮换只改一个变量）
+
+| 实验 ID | Affinity 策略 | `RUN_MULTIPLE_PRIORITIES` | 观察点 |
+|---------|---------------|---------------------------|--------|
+| LB-0 | 全部钉核（对照组，类 AMP） | 0 或 1 | 基线抖动/吞吐 |
+| LB-1 | 硬实时钉核；工人 `0x3` 可漂移 | 1 | 加速比、迁移开销 |
+| LB-2 | 仅 Idle/Timer 钉核；业务全漂移 | 1 | 最激进均衡 |
+| LB-3 | 同 LB-1，但 `RUN_MULTIPLE_PRIORITIES=0` | 0 | 优先级语义对并行的影响 |
+
+#### 推荐指标
+
+| 指标 | 怎么采 |
+|------|--------|
+| 每核占用 | Idle hook 或运行时统计 `configGENERATE_RUN_TIME_STATS` |
+| 任务实际运行核 | 周期读 `portGET_CORE_ID()` 直方图 |
+| 硬实时抖动 | GPIO 翻转 + 示波器 / 私有定时器捕获 |
+| 吞吐 | 工人任务完成计数 / 秒 |
+| 同步开销 | 跨核 Queue 往返时延 P50/P99 |
+| 异常 | `configASSERT`、栈高水位、HardFault 日志 |
+
+#### 试验纪律
+
+1. 先跑通 LB-0（全钉核），确认 SMP port 本身稳定。  
+2. 再放开工人漂移（LB-1）；**永不**让硬实时控制环无 affinity 乱漂。  
+3. 每次只改亲和或只改 `RUN_MULTIPLE_PRIORITIES`。  
+4. 记录 Kernel/port commit、时钟、tick、编译优化等级，保证可复现。
+
+### 9.9 驱动与中断（试验也能翻车的点）
+
+1. **外设驱动**：默认假设不安全；试验阶段用「驱动任务/ISR 钉同一核」降低风险。  
+2. **SPI 中断**：GIC target 与处理任务同核。  
+3. **不要**在持有自旋锁时调用可能阻塞的 FreeRTOS API。  
+4. lwIP/文件系统等：优先钉 CPU0，避免协议栈隐式全局状态被双核踩。
+
+### 9.10 SMP 里程碑（试验线）
+
+| 阶段 | 交付 |
+|------|------|
+| S1 | 单镜像双核 idle；串口打印 `core0/core1` |
+| S2 | 两任务互钉两核；Queue 跨核收发 soak 12 h |
+| S3 | LB-0/LB-1 指标报表（占用、抖动、吞吐） |
+| S4 | 常用驱动钉核白名单 + 已知非线程安全清单 |
+| S5 | （可选）评估是否值得从 AMP 迁一部分业务到 SMP |
+
+### 9.11 与 AMP 的关系
+
+- **AMP**：量产/认证/强隔离默认路径（本文第 3–8 章）。  
+- **SMP**：统一任务模型与负载均衡**试验路径**（本章）。  
+- 两套工程可共存（不同 build flavor）；用同一套业务任务源码时，通过薄封装切换「AMP：本核创建 / SMP：create+affinity」。
 
 ---
 
@@ -648,19 +799,22 @@ fw/
 - 使用 `libmetal` + `open-amp`，virtio 描述符放在共享区。
 - 仍建议保留“任务只在本核创建”的亲和模型；RPMsg 仅替换第 8.3 节自定义 IPC。
 
-## 附录 B：SMP 亲和速查
+## 附录 B：SMP 亲和与负载均衡速查
 
 ```c
 TaskHandle_t h;
 xTaskCreate(CtrlLoopTask, "tCtrl", 512, NULL, 6, &h);
-vTaskCoreAffinitySet(h, (1u << 1)); /* 钉死在 core1 */
-```
-
-查询：
-
-```c
+vTaskCoreAffinitySet(h, (1u << 1));              /* 仅 CPU1 */
+vTaskCoreAffinitySet(h, (1u << 0) | (1u << 1)); /* CPU0+CPU1，可漂移 */
 UBaseType_t m = vTaskCoreAffinityGet(h);
 ```
+
+负载均衡试验口诀：
+
+1. 硬实时 **钉死**；工人任务再放漂。  
+2. 先 LB-0（全钉）再 LB-1（工人可漂）。  
+3. 看加速比的同时盯硬实时抖动，抖动恶化则收回 affinity。  
+4. 驱动默认钉核；确认 SMP 安全前不要双核并发进同一驱动。
 
 ## 附录 C：评审检查清单
 
@@ -778,3 +932,4 @@ v1.2 起增加本附录：对关键硬件与启动事实对照 AMD/Xilinx 与 Fr
 | 1.3 | 2026-12-07 | 修正图 5/§6：补 CPU1 WFE、强调先写 0xFFFFFFF0 再 SEV；心跳改由调度后 tBootMgr 完成；澄清 SEV≠SGI |
 | 1.4 | 2026-12-07 | 审查修正：入口为 32-bit 对齐非 32 字节；GIC 非 GIC-400；OCM 高段通常 64KB；TTC 为 SPI；magic 非法十六进制；4.1 任务域标注；tBootMgr 职责；A9 用 MMU |
 | 1.5 | 2026-12-07 | 再审：IPC 默认改推 DDR 并避让 OCM/Boot 保留重叠；RingCtrl 与全局头分离；私有定时器 vs Global Timer；同步 Word/图中 tBootMgr 文案 |
+| 1.6 | 2026-12-08 | 扩展第 9 章为 SMP 实现指南：统一任务模型、port 清单、启动骨架、LB 试验矩阵与指标；定位 AMP 量产 / SMP 试验并行 |

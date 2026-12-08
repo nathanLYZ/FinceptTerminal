@@ -658,7 +658,7 @@ def set_page(doc):
         footer.is_linked_to_previous = False
         p = footer.paragraphs[0]
         p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        run = p.add_run("Zynq-7000 双核 FreeRTOS 任务亲和详细设计  ·  v1.5")
+        run = p.add_run("Zynq-7000 双核 FreeRTOS 任务亲和详细设计  ·  v1.6")
         set_run_font(run, size=8, color=(120, 130, 140))
 
 
@@ -676,11 +676,11 @@ def build_docx(figures: dict[str, Path]) -> Path:
 
     sub = doc.add_paragraph()
     sub.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    r = sub.add_run("Asymmetric Multi-Processing（AMP）主方案  ·  SMP 备选")
+    r = sub.add_run("AMP 量产基线  ·  SMP 统一任务模型 / 负载均衡试验")
     set_run_font(r, size=12, color=(31, 111, 139))
 
     meta = [
-        ("文档版本", "1.5（再审修正；IPC/OCM/tick 澄清）"),
+        ("文档版本", "1.6（SMP 统一任务模型 / 负载均衡试验指南）"),
         ("目标平台", "Xilinx/AMD Zynq-7000（双核 Cortex-A9）"),
         ("RTOS", "FreeRTOS（Kernel + 可选 SMP / OpenAMP）"),
         ("文档类型", "详细设计（HLD + LLD）"),
@@ -692,7 +692,7 @@ def build_docx(figures: dict[str, Path]) -> Path:
 
     note = doc.add_paragraph()
     note.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    r = note.add_run("量产推荐：AMP 双镜像 + 共享内存 IPC + GIC 按核路由")
+    r = note.add_run("量产：AMP 基线  ·  试验：SMP 统一任务模型 + 负载均衡（第 9 章）")
     set_run_font(r, size=11, bold=True, color=(196, 122, 22))
 
     doc.add_page_break()
@@ -710,7 +710,7 @@ def build_docx(figures: dict[str, Path]) -> Path:
             "6 启动与核拉起",
             "7 中断与核绑定",
             "8 软件模块与 IPC",
-            "9 SMP 备选方案",
+            "9 SMP 实现指南（统一任务模型 · 负载均衡）",
             "10 配置、测试、风险与验收",
         ],
     )
@@ -971,15 +971,55 @@ def build_docx(figures: dict[str, Path]) -> Path:
     )
 
     # 9
-    add_heading(doc, "9 SMP 备选方案", 1)
-    add_para(doc, "若采用单一 FreeRTOS SMP 内核：")
+    add_heading(doc, "9 SMP 实现指南（统一任务模型 · 负载均衡试验）", 1)
+    add_para(
+        doc,
+        "定位：AMP 保量产；SMP 做统一任务模型与负载均衡试验。官方 Zynq/CA9 port 多为单核，需 SMP Kernel + 改造 port（IPI/自旋锁/双核启动/每核 tick）。",
+    )
+    add_heading(doc, "9.1 关键配置", 2)
     add_code(
         doc,
-        "#define configNUMBER_OF_CORES      2\n"
-        "#define configUSE_CORE_AFFINITY    1\n\n"
-        "vTaskCoreAffinitySet(taskHandle, (1U << 1));  /* 钉在 CPU1 */",
+        "#define configNUMBER_OF_CORES             2\n"
+        "#define configUSE_CORE_AFFINITY           1\n"
+        "#define configRUN_MULTIPLE_PRIORITIES     1  /* 看并行加速；要严优先级语义改 0 */\n"
+        "#define configUSE_TASK_PREEMPTION_DISABLE 1\n",
     )
-    add_para(doc, "仍需验证 SCU、IPI、逐核 tick 与驱动 SMP 安全性。建议先 AMP 落地业务，再评估迁移。")
+    add_heading(doc, "9.2 统一任务模型", 2)
+    add_para(doc, "单 ELF；全部任务在 CPU0 上 xTaskCreate；用 affinity 表达放置，不再按镜像过滤创建。")
+    add_code(
+        doc,
+        "xTaskCreate(CtrlLoopTask, \"ctrl\", 512, NULL, 6, &hCtrl);\n"
+        "xTaskCreate(WorkerTask,   \"wa\",   512, NULL, 4, &hWa);\n"
+        "vTaskCoreAffinitySet(hCtrl, (1u << 1));                 /* 硬实时钉 CPU1 */\n"
+        "vTaskCoreAffinitySet(hWa,   (1u << 0) | (1u << 1));     /* 工人可漂移 */\n",
+    )
+    add_heading(doc, "9.3 负载均衡试验矩阵", 2)
+    add_table(
+        doc,
+        ["实验", "策略", "观察"],
+        [
+            ["LB-0", "全部钉核（对照）", "基线抖动/吞吐"],
+            ["LB-1", "硬实时钉核；工人 0x3 可漂", "加速比、迁移开销"],
+            ["LB-2", "业务尽量漂移", "最激进均衡"],
+            ["LB-3", "同 LB-1 且 RUN_MULTIPLE_PRIORITIES=0", "优先级语义影响"],
+        ],
+        col_widths=[2.5, 7.5, 6.0],
+    )
+    add_para(
+        doc,
+        "纪律：先 LB-0 再 LB-1；硬实时禁止无 affinity 乱漂；每次只改一个变量；采集每核占用、运行核直方图、GPIO 抖动、跨核 Queue 时延。",
+    )
+    add_heading(doc, "9.4 Port / 启动要点", 2)
+    add_bullets(
+        doc,
+        [
+            "开 SCU；DDR Normal Shareable；一份堆；每核私有 tick（推荐 PPI ID 29）",
+            "写 0xFFFFFFF0 + SEV 拉 CPU1 进同一镜像 secondary 入口",
+            "必须有 Yield IPI、双核临界区自旋锁、portGET_CORE_ID",
+            "驱动默认钉核；确认线程安全前禁止双核并发进同一驱动",
+            "二次拉起参考 AR#53828",
+        ],
+    )
 
     # 10
     add_heading(doc, "10 配置、测试、风险与验收", 1)
@@ -1115,7 +1155,7 @@ def build_docx(figures: dict[str, Path]) -> Path:
 
     add_para(
         doc,
-        "修订记录：v1.0–v1.4 见 Markdown；v1.5 再审（IPC 避让 OCM/Boot 重叠、Ring 头分离、私有定时器、同步图文 tBootMgr）。",
+        "修订记录：v1.0–v1.5 见 Markdown；v1.6 扩展 SMP 为统一任务模型/负载均衡试验指南（配置、启动、LB 矩阵、port 清单）。",
         size=9,
         color=(91, 107, 124),
     )
