@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |------|------|
-| 文档版本 | 1.7 |
+| 文档版本 | 1.8 |
 | 目标平台 | Xilinx/AMD Zynq-7000（双核 Cortex-A9） |
 | RTOS | FreeRTOS（Kernel + 可选 SMP / OpenAMP） |
 | 文档类型 | 详细设计（HLD + LLD） |
@@ -472,7 +472,8 @@ BaseType_t Ipc_Recv(IpcMsg *msg, TickType_t timeout); /* 本核接收任务调�
 ## 9. SMP 实现指南（统一任务模型 · 负载均衡试验）
 
 > **目标读者：** 需要「一套任务/队列模型、可做负载均衡实验」的团队。  
-> **现实约束：** Xilinx/Vitis 自带 FreeRTOS 与主线 `ARM_CA9` port 基本是**单核**；SMP 要 Kernel SMP + **改造/引入 Zynq SMP port**。社区有试验端口与论文实现，**不能默认开箱即用**。
+> **现实约束：** Xilinx 自带 FreeRTOS 与主线 `ARM_CA9` port 基本是**单核**；SMP 要 Kernel SMP + **改造/引入 Zynq SMP port**。社区有试验端口与论文实现，**不能默认开箱即用**。  
+> **Vivado/SDK 2017.4：** 自带多为 FreeRTOS **9.0.1（`freertos901_xilinx`）**，**无 SMP**。该环境下优先 AMP；SMP 须手动换新 Kernel。详见 [`smp_lab/SDK_2017_4.md`](./zynq7000_freertos/smp_lab/SDK_2017_4.md)。
 
 ### 9.1 目标与非目标
 
@@ -936,3 +937,4 @@ v1.2 起增加本附录：对关键硬件与启动事实对照 AMD/Xilinx 与 Fr
 | 1.5 | 2026-12-07 | 再审：IPC 默认改推 DDR 并避让 OCM/Boot 保留重叠；RingCtrl 与全局头分离；私有定时器 vs Global Timer；同步 Word/图中 tBootMgr 文案 |
 | 1.6 | 2026-12-08 | 扩展第 9 章为 SMP 实现指南：统一任务模型、port 清单、启动骨架、LB 试验矩阵与指标；定位 AMP 量产 / SMP 试验并行 |
 | 1.7 | 2026-12-08 | 增加 `docs/zynq7000_freertos/smp_lab/` S1 试验骨架（main/secondary/affinity/checklist） |
+| 1.8 | 2026-12-08 | 明确 Vivado/SDK 2017.4：无自带 SMP；补充 `smp_lab/SDK_2017_4.md` 与 AMP/SMP 路线 |

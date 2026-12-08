@@ -1,59 +1,69 @@
 # Zynq-7000 FreeRTOS SMP 试验仓 · S1
 
-**目标（S1）：** 单 ELF、双核都进入 FreeRTOS 调度，串口周期性打印 `core id`（idle 或探针任务）。
+**目标（S1）：** 单 ELF、双核都进入 FreeRTOS 调度，串口周期性打印 `core id`。
 
-对应设计文档第 9.10 节里程碑 **S1**。量产仍走 AMP；本目录只服务 **统一任务模型 / 负载均衡试验**。
+对应设计文档第 9.10 节。量产仍走 AMP；本目录服务 **统一任务模型 / 负载均衡试验**。
+
+## 重要：若你是 Vivado / SDK **2017.4**
+
+先读 **[`SDK_2017_4.md`](./SDK_2017_4.md)**。
+
+- 软件 IDE 是 **Xilinx SDK 2017.4**（不是 Vitis）
+- 自带 BSP 多为 **FreeRTOS 9.0.1（`freertos901_xilinx`），无 SMP**
+- **不能**在默认 BSP 上只开 `configNUMBER_OF_CORES` 就当 SMP
+- **2017.4 上建议先做 AMP 双核**；SMP 需手动换新 Kernel + 自备 SMP port
 
 ## 当前状态
 
-本树是 **可对接 Vitis/BSP 的源码骨架**，不是完整可烧录工程：
+本树是 **源码骨架**，不是开箱可烧录的 2017.4 工程：
 
-- 已给出：`FreeRTOSConfig` SMP 项、CPU0/CPU1 启动骨架、亲和示例、port 检查清单
-- 待你接入：真实 Zynq BSP、`Xil_*` / `XScuGic`、以及 **SMP 改造后的 CA9 port**（IPI / 自旋锁 / secondary start）
+- 已给出：SMP 配置项、CPU0/CPU1 启动骨架、亲和示例、检查清单
+- 待接入：SDK 2017.4 的 `xil_*` / `xscugic` / `xscutimer`，以及 **SMP 版 CA9 port**
 
 ## 目录
 
 ```
 smp_lab/
   README.md
+  SDK_2017_4.md          ← 2017.4 工具链说明（必读）
   CHECKLIST_S1.md
-  include/FreeRTOSConfig.h
-  include/board_smp.h
-  include/app_tasks.h
-  src/main.c
-  src/secondary_core.c
-  src/board_smp_stub.c
-  src/app_tasks.c
+  include/...
+  src/...
 ```
 
-## 接入步骤（板级）
+## 在 SDK 2017.4 上的两种用法
 
-1. 用 Vitis 建 Zynq FreeRTOS 工程（或已有单核工程），换成带 SMP 的 FreeRTOS Kernel。
-2. 用社区/自研 **Zynq SMP port** 替换单核 `port.c` / `portmacro.h`（必须过 `CHECKLIST_S1.md`）。
-3. 把本目录 `include/`、`src/` 加入工程；删除冲突的旧 `main`。
-4. 链接脚本保持 **单一镜像**；确认 DDR 为 Normal Shareable，SCU 开启。
-5. 烧录后期望 UART 类似：
-   ```
-   [S1] boot CPU0
-   [S1] release CPU1
-   [S1] CPU1 online
-   [probe] core=0
-   [probe] core=1
-   ```
+### A. 先 AMP（推荐立刻做）
+
+用 SDK 建两个 FreeRTOS/裸机应用（`ps7_cortexa9_0` / `_1`），按设计文档 AMP 章分区 DDR、拉核、IPC。  
+**不依赖本目录 SMP 骨架。**
+
+### B. 坚持 SMP（本目录）
+
+1. SDK Application 绑在 **`ps7_cortexa9_0`**，单一 ELF。
+2. 手动替换为带 SMP 的 FreeRTOS Kernel（远新于 9.0.1）+ Zynq SMP port。
+3. 加入本目录 `include/`、`src/`；实现 `board_smp_stub.c` 中 TODO（2017.4 驱动 API）。
+4. 通过 `CHECKLIST_S1.md` 后再烧板。
+
+期望日志：
+
+```
+[S1] boot CPU0
+[S1] release CPU1
+[S1] CPU1 online
+[probe0] core=0
+[probe1] core=1
+```
 
 ## 实验开关
 
-`app_tasks.c` 中：
-
 | 宏 | 含义 |
 |----|------|
-| `SMP_LAB_LB_MODE 0` | LB-0：探针任务钉在各自核（对照） |
-| `SMP_LAB_LB_MODE 1` | LB-1：工人可在两核漂移（S3 再用） |
+| `SMP_LAB_LB_MODE 0` | LB-0：探针钉核（S1 默认） |
+| `SMP_LAB_LB_MODE 1` | LB-1：工人可漂移（S1 通过后再开） |
 
-S1 请保持 `SMP_LAB_LB_MODE 0`。
+## 下一步（按你的 2017.4）
 
-## 下一步
-
-- **S1 完成标准：** 双核持续打印不同 `core id`，12h 无复位。
-- **S2：** 跨核 Queue soak（见设计文档 9.10）。
-- **S3：** LB-0 / LB-1 指标表。
+1. 确认 SDK 里 FreeRTOS BSP 名称（多为 `freertos901_xilinx`）
+2. **优先 AMP 双核最小工程**（CPU0 UART + 拉起 CPU1 blink）
+3. 若必须 SMP：按 `SDK_2017_4.md` 路线 B 做 Kernel/port 移植专项

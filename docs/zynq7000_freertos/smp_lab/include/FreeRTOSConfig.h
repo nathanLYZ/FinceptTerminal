@@ -1,7 +1,11 @@
 /*
  * SMP lab FreeRTOSConfig skeleton for Zynq-7000.
- * Merge/adapt into your Vitis BSP FreeRTOSConfig.h — do not drop board-specific
- * interrupt controller and CPU clock settings from the vendor template.
+ *
+ * Vivado/SDK 2017.4 note:
+ *   Stock freertos901_xilinx (FreeRTOS 9.0.1) has NO SMP. Do not paste these
+ *   SMP options into the 9.0.1 BSP and expect it to work. Import a modern
+ *   SMP-capable FreeRTOS Kernel first, then merge board-specific GIC/clock
+ *   settings from the SDK 2017.4 template.
  */
 #ifndef FREERTOS_CONFIG_H
 #define FREERTOS_CONFIG_H

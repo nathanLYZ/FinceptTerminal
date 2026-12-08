@@ -2,9 +2,16 @@
 
 全部勾选前，不要进入 LB-1 负载均衡试验。
 
+## 工具链门禁（Vivado / SDK 2017.4）
+
+- [ ] 已确认使用的是 **SDK 2017.4**（不是 Vitis）
+- [ ] 已确认 **没有**使用自带 `freertos901_xilinx` 直接当 SMP（9.0.1 无 SMP）
+- [ ] 若仍用 2017.4：已手动接入含 SMP 的 Kernel + CA9 SMP port（见 `SDK_2017_4.md`）
+- [ ] 或者：本阶段改走 **AMP**，SMP S1 推迟
+
 ## Kernel / Config
 
-- [ ] FreeRTOS Kernel 支持 SMP（`configNUMBER_OF_CORES == 2`）
+- [ ] FreeRTOS Kernel 支持 SMP（`configNUMBER_OF_CORES == 2`）——**版本须远新于 9.0.1**
 - [ ] `configUSE_CORE_AFFINITY == 1`
 - [ ] `FreeRTOSConfig.h` 中时钟、`configTICK_RATE_HZ` 与板级一致
 

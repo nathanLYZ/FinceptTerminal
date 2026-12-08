@@ -16,4 +16,6 @@ python3 docs/zynq7000_freertos/generate_docx.py
 
 ## SMP 试验下一步
 
-见 `smp_lab/README.md` 与 `smp_lab/CHECKLIST_S1.md`。在 Vitis 中接入 SMP Kernel/port 后，先完成 S1 再做 LB-1。
+见 `smp_lab/README.md`、`smp_lab/SDK_2017_4.md`、`smp_lab/CHECKLIST_S1.md`。
+
+若工具链是 **Vivado/SDK 2017.4**：自带 FreeRTOS 9.x **无 SMP**；建议先 AMP 双核，SMP 需手动换新 Kernel + port。
