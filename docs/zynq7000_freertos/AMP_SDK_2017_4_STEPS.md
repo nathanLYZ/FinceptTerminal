@@ -2,14 +2,15 @@
 
 适用：你已有 **Vivado 2017.4** 硬件工程，软件用 **Xilinx SDK 2017.4**，BSP 为 **`freertos901_xilinx`（FreeRTOS 9.0.1）**。
 
-> **若你要直接 SD 卡启动（推荐主路径）：**  
-> 请跟这篇专文 → [`AMP_SD_BOOT_SDK_2017_4.md`](./AMP_SD_BOOT_SDK_2017_4.md)  
-> 本文保留工程拆分、链接脚本、拉核代码与 JTAG 备选；SD 制作以专文为准。
+> **启动介质专文：**  
+> - SD（开发推荐）：[`AMP_SD_BOOT_SDK_2017_4.md`](./AMP_SD_BOOT_SDK_2017_4.md)  
+> - QSPI Flash（量产常见）：[`AMP_QSPI_BOOT_SDK_2017_4.md`](./AMP_QSPI_BOOT_SDK_2017_4.md)  
+> 本文保留工程拆分、链接脚本、拉核代码与 JTAG 备选。
 
 目标（最小可运行）：
 
 1. CPU0、CPU1 各跑一份 FreeRTOS
-2. FSBL 从 SD 装两个 ELF；CPU0 通过 `0xFFFFFFF0` + `SEV` 拉起 CPU1
+2. FSBL 从启动介质装两个 ELF；CPU0 通过 `0xFFFFFFF0` + `SEV` 拉起 CPU1
 3. 串口证明双核都在跑
 4. （可选）SharedIPC + SGI
 

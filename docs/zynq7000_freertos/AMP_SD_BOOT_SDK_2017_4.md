@@ -250,6 +250,7 @@ bootgen -image amp_sd.bif -o i BOOT.bin -w on
 1. SharedIPC + SGI 心跳（主设计文档第 5–8 章）  
 2. 任务分区：控制@CPU1，管理@CPU0  
 3. 再评估是否值得上 SMP（2017.4 成本高，见 `smp_lab/SDK_2017_4.md`）  
+4. 量产改 **QSPI Flash 启动**（同一 `BOOT.bin`，烧 Flash + 拨码）：见 [`AMP_QSPI_BOOT_SDK_2017_4.md`](./AMP_QSPI_BOOT_SDK_2017_4.md)
 
 ---
 
@@ -258,4 +259,5 @@ bootgen -image amp_sd.bif -o i BOOT.bin -w on
 - UG585 *Starting Code on CPU 1*  
 - XAPP1079（AMP；早期 FSBL 多文件技巧；2017.4 标准 FSBL 已多 ELF）  
 - 总步骤（含 JTAG 备选）：`AMP_SDK_2017_4_STEPS.md`  
+- QSPI Flash 启动：`AMP_QSPI_BOOT_SDK_2017_4.md`  
 - 主设计：`../ZYNQ7000_FREERTOS_DUAL_CORE_DESIGN.md`

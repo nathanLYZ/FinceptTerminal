@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |------|------|
-| 文档版本 | 1.10 |
+| 文档版本 | 1.11 |
 | 目标平台 | Xilinx/AMD Zynq-7000（双核 Cortex-A9） |
 | RTOS | FreeRTOS（Kernel + 可选 SMP / OpenAMP） |
 | 文档类型 | 详细设计（HLD + LLD） |
@@ -475,6 +475,7 @@ BaseType_t Ipc_Recv(IpcMsg *msg, TickType_t timeout); /* 本核接收任务调�
 > **现实约束：** Xilinx 自带 FreeRTOS 与主线 `ARM_CA9` port 基本是**单核**；SMP 要 Kernel SMP + **改造/引入 Zynq SMP port**。社区有试验端口与论文实现，**不能默认开箱即用**。  
 > **Vivado/SDK 2017.4：** 自带多为 FreeRTOS **9.0.1（`freertos901_xilinx`）**，**无 SMP**。该环境下优先 AMP；SMP 须手动换新 Kernel。  
 > - 路线 A **SD 启动**：[`AMP_SD_BOOT_SDK_2017_4.md`](./zynq7000_freertos/AMP_SD_BOOT_SDK_2017_4.md)  
+> - 路线 A **QSPI Flash 启动**：[`AMP_QSPI_BOOT_SDK_2017_4.md`](./zynq7000_freertos/AMP_QSPI_BOOT_SDK_2017_4.md)  
 > - 路线 A 总步骤：[`AMP_SDK_2017_4_STEPS.md`](./zynq7000_freertos/AMP_SDK_2017_4_STEPS.md)  
 > - SMP 约束：[`smp_lab/SDK_2017_4.md`](./zynq7000_freertos/smp_lab/SDK_2017_4.md)
 
@@ -943,3 +944,4 @@ v1.2 起增加本附录：对关键硬件与启动事实对照 AMD/Xilinx 与 Fr
 | 1.8 | 2026-12-08 | 明确 Vivado/SDK 2017.4：无自带 SMP；补充 `smp_lab/SDK_2017_4.md` 与 AMP/SMP 路线 |
 | 1.9 | 2026-12-08 | 细化路线 A：`AMP_SDK_2017_4_STEPS.md`（SDK 建工程、链接脚本、拉核、JTAG/排障/SD） |
 | 1.10 | 2026-12-08 | SD 启动优先专文 `AMP_SD_BOOT_SDK_2017_4.md`（FSBL、BOOT.bin 顺序、拨码、排障） |
+| 1.11 | 2026-12-08 | QSPI Flash 启动专文 `AMP_QSPI_BOOT_SDK_2017_4.md`（与 SD 同 BOOT.bin，烧录+拨码） |
