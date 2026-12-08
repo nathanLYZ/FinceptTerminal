@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |------|------|
-| 文档版本 | 1.6 |
+| 文档版本 | 1.7 |
 | 目标平台 | Xilinx/AMD Zynq-7000（双核 Cortex-A9） |
 | RTOS | FreeRTOS（Kernel + 可选 SMP / OpenAMP） |
 | 文档类型 | 详细设计（HLD + LLD） |
@@ -636,9 +636,11 @@ void Application_CreateAllTasks(void)
 
 ### 9.10 SMP 里程碑（试验线）
 
+工程骨架（源码树）：[`docs/zynq7000_freertos/smp_lab/`](./zynq7000_freertos/smp_lab/)
+
 | 阶段 | 交付 |
 |------|------|
-| S1 | 单镜像双核 idle；串口打印 `core0/core1` |
+| S1 | 单镜像双核 idle；串口打印 `core0/core1`（**当前骨架目标**） |
 | S2 | 两任务互钉两核；Queue 跨核收发 soak 12 h |
 | S3 | LB-0/LB-1 指标报表（占用、抖动、吞吐） |
 | S4 | 常用驱动钉核白名单 + 已知非线程安全清单 |
@@ -933,3 +935,4 @@ v1.2 起增加本附录：对关键硬件与启动事实对照 AMD/Xilinx 与 Fr
 | 1.4 | 2026-12-07 | 审查修正：入口为 32-bit 对齐非 32 字节；GIC 非 GIC-400；OCM 高段通常 64KB；TTC 为 SPI；magic 非法十六进制；4.1 任务域标注；tBootMgr 职责；A9 用 MMU |
 | 1.5 | 2026-12-07 | 再审：IPC 默认改推 DDR 并避让 OCM/Boot 保留重叠；RingCtrl 与全局头分离；私有定时器 vs Global Timer；同步 Word/图中 tBootMgr 文案 |
 | 1.6 | 2026-12-08 | 扩展第 9 章为 SMP 实现指南：统一任务模型、port 清单、启动骨架、LB 试验矩阵与指标；定位 AMP 量产 / SMP 试验并行 |
+| 1.7 | 2026-12-08 | 增加 `docs/zynq7000_freertos/smp_lab/` S1 试验骨架（main/secondary/affinity/checklist） |
