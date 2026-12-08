@@ -2,12 +2,16 @@
 
 适用：你已有 **Vivado 2017.4** 硬件工程，软件用 **Xilinx SDK 2017.4**，BSP 为 **`freertos901_xilinx`（FreeRTOS 9.0.1）**。
 
+> **若你要直接 SD 卡启动（推荐主路径）：**  
+> 请跟这篇专文 → [`AMP_SD_BOOT_SDK_2017_4.md`](./AMP_SD_BOOT_SDK_2017_4.md)  
+> 本文保留工程拆分、链接脚本、拉核代码与 JTAG 备选；SD 制作以专文为准。
+
 目标（最小可运行）：
 
-1. CPU0、CPU1 各跑一份 FreeRTOS（或 CPU1 先裸机也可，本文按双 FreeRTOS）
-2. CPU0 通过 `0xFFFFFFF0` + `SEV` 拉起 CPU1
-3. 两边串口（或同一 UART 加核号前缀）周期性打印，证明双核都在跑
-4. （可选进阶）SharedIPC + SGI 互通心跳
+1. CPU0、CPU1 各跑一份 FreeRTOS
+2. FSBL 从 SD 装两个 ELF；CPU0 通过 `0xFFFFFFF0` + `SEV` 拉起 CPU1
+3. 串口证明双核都在跑
+4. （可选）SharedIPC + SGI
 
 > 这是 **AMP**，不是 SMP：两个 ELF、两套调度器；2017.4 默认工具链下最稳。
 
@@ -290,17 +294,16 @@ con
 
 ---
 
-## 8. （可选）做成 SD 卡启动
+## 8. SD 卡启动（主路径）
 
-JTAG 调通后再做：
+完整逐步说明见：**[`AMP_SD_BOOT_SDK_2017_4.md`](./AMP_SD_BOOT_SDK_2017_4.md)**
 
-1. SDK 建 **Zynq FSBL** 工程（`zynq_amp_fsbl`）
-2. 可能需改 FSBL：加载 **两个** ELF，并处理 CPU1 启动向量文件（XAPP1079 用 load address `0xFFFFFFF0` 的 dummy 文件技巧）
-3. `Xilinx Tools → Create Zynq Boot Image`
-   - 顺序一般：`fsbl.elf` → `bitstream`（可选）→ `app_cpu0.elf` → `app_cpu1.elf` →（可选）`cpu1_bootvec.bin`
-4. 生成 `BOOT.bin` 拷到 SD，板卡设 SD 启动
+摘要：
 
-> 2017.4 下 FSBL 改法请对照 **XAPP1079** 工程说明；不同板 BSP 细节略有差异。
+1. 建标准 **Zynq FSBL**（2017.4 一般已支持多 ELF，通常不用旧版 dummy `cpu1_bootvec.bin`）
+2. `Create Boot Image` 顺序：`amp_fsbl.elf` →（可选 bit）→ `app_cpu0.elf` → `app_cpu1.elf`
+3. 生成 **`BOOT.bin`** 放到 SD 根目录，拨码 **SD 启动**
+4. FSBL 只跳 CPU0；CPU0 应用内再 `0xFFFFFFF0` + `SEV` 拉 CPU1
 
 ---
 

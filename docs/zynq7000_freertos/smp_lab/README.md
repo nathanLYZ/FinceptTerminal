@@ -35,8 +35,8 @@ smp_lab/
 
 ### A. 先 AMP（推荐立刻做）
 
-逐步手册：[`../AMP_SDK_2017_4_STEPS.md`](../AMP_SDK_2017_4_STEPS.md)  
-用 SDK 建两个 FreeRTOS 应用（`ps7_cortexa9_0` / `_1`），分区 DDR、拉核、再 IPC。  
+**直接 SD 启动：** [`../AMP_SD_BOOT_SDK_2017_4.md`](../AMP_SD_BOOT_SDK_2017_4.md)  
+总步骤：[`../AMP_SDK_2017_4_STEPS.md`](../AMP_SDK_2017_4_STEPS.md)  
 **不依赖本目录 SMP 骨架。**
 
 ### B. 坚持 SMP（本目录）
