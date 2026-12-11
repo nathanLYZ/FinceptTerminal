@@ -195,7 +195,7 @@ class LSectionSolution:
     note: str
 
 
-def _fmt_lc(kind: str, value: float) -> str:
+def format_lc(kind: str, value: float) -> str:
     if kind == "L":
         if value >= 1e-6:
             return f"{value * 1e6:.3f} µH"
@@ -205,6 +205,10 @@ def _fmt_lc(kind: str, value: float) -> str:
             return f"{value * 1e9:.3f} nF"
         return f"{value * 1e12:.3f} pF"
     return "—"
+
+
+# Backward-compatible alias
+_fmt_lc = format_lc
 
 
 def design_l_section(z_load: ComplexLike, z0: float, freq_hz: float) -> List[LSectionSolution]:

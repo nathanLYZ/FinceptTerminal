@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import unittest
 
+from lessons import LESSONS
+from schematic import demo_topologies, steps_to_elements
 from smith_math import (
     design_l_section,
     gamma_to_z,
@@ -43,6 +45,15 @@ class SmithMathTests(unittest.TestCase):
             zn = sol.zn_final
             self.assertAlmostEqual(zn.real, 1.0, places=5)
             self.assertAlmostEqual(zn.imag, 0.0, places=5)
+
+    def test_lessons_and_schematic_helpers(self) -> None:
+        self.assertGreaterEqual(len(LESSONS), 6)
+        self.assertTrue(all(lesson.title and lesson.body for lesson in LESSONS))
+        demos = demo_topologies()
+        self.assertGreaterEqual(len(demos), 4)
+        sols = design_l_section(25 + 40j, 50.0, 100e6)
+        elements = steps_to_elements(sols[0].steps)
+        self.assertEqual(len(elements), len(sols[0].steps))
 
 
 if __name__ == "__main__":

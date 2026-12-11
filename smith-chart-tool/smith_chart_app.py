@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import tkinter as tk
 from tkinter import messagebox, ttk
-from typing import List
+from typing import List, Optional
 
 import matplotlib
 
@@ -15,6 +15,29 @@ import numpy as np
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 from matplotlib.figure import Figure
 from matplotlib.patches import Circle
+
+from lessons import LESSONS, Lesson, LessonDemo
+from schematic import demo_topologies, draw_matching_schematic, steps_to_elements
+from smith_math import (
+    DEFAULT_R_CIRCLES,
+    DEFAULT_X_ARCS,
+    LSectionSolution,
+    MatchStep,
+    conductance_circle,
+    design_l_section,
+    gamma_path_from_zn,
+    gamma_to_z,
+    lc_from_normalized_reactance,
+    lc_from_normalized_susceptance,
+    metrics_from_z,
+    reactance_arc,
+    resistance_circle,
+    series_reactance_path,
+    shunt_susceptance_path,
+    susceptance_arc,
+    vswr_circle_gamma,
+    z_to_gamma,
+)
 
 
 def _configure_chinese_font() -> None:
@@ -37,24 +60,6 @@ def _configure_chinese_font() -> None:
 
 _configure_chinese_font()
 
-from smith_math import (
-    DEFAULT_R_CIRCLES,
-    DEFAULT_X_ARCS,
-    LSectionSolution,
-    conductance_circle,
-    design_l_section,
-    gamma_path_from_zn,
-    gamma_to_z,
-    metrics_from_z,
-    reactance_arc,
-    resistance_circle,
-    series_reactance_path,
-    shunt_susceptance_path,
-    susceptance_arc,
-    vswr_circle_gamma,
-    z_to_gamma,
-)
-
 HELP_TEXT = """史密斯圆图 · 射频阻抗匹配学习要点
 
 1. 归一化阻抗 z = Z / Z0 = r + jx
@@ -64,11 +69,8 @@ HELP_TEXT = """史密斯圆图 · 射频阻抗匹配学习要点
 5. 圆心 Γ=0 → 完全匹配（Z = Z0）
 6. |Γ| 越大，驻波比 VSWR 越高，回波损耗越小
 
-操作提示
-• 左侧输入负载 R、X、Z0、频率，点「更新阻抗点」
-• 也可直接在圆图上点击，快速放置负载点
-• 「匹配元件」可逐步串联/并联 L 或 C，观察轨迹
-• 「自动 L 节匹配」给出教科书式两元件匹配方案
+建议先打开「原理课堂」按第 1–6 课学习，
+再回到圆图页动手匹配，并在「匹配电路图」核对网络。
 """
 
 
@@ -76,8 +78,8 @@ class SmithChartApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title("史密斯圆图 · 射频阻抗匹配学习工具")
-        self.geometry("1280x820")
-        self.minsize(1100, 700)
+        self.geometry("1380x860")
+        self.minsize(1180, 720)
 
         self.z0 = tk.DoubleVar(value=50.0)
         self.r_ohm = tk.DoubleVar(value=25.0)
@@ -90,13 +92,18 @@ class SmithChartApp(tk.Tk):
         self.shunt_b = tk.DoubleVar(value=0.5)
 
         self.current_zn = complex(0.5, 0.8)
+        self.load_zn = complex(0.5, 0.8)
         self.path_segments: List[np.ndarray] = []
+        self.match_steps: List[MatchStep] = []
         self.match_solutions: List[LSectionSolution] = []
+        self.schematic_note = "源 — 匹配网络 — 负载。添加元件或自动匹配后这里会更新。"
+        self.current_lesson_index = 0
 
         self._build_style()
         self._build_layout()
         self._draw_chart_base()
         self.update_from_inputs(reset_path=True)
+        self._show_lesson(0)
 
     def _build_style(self) -> None:
         self.configure(bg="#e8eef4")
@@ -115,6 +122,8 @@ class SmithChartApp(tk.Tk):
         style.configure("TCheckbutton", background="#f7fafc", font=("Segoe UI", 10))
         style.configure("TLabelframe", background="#f7fafc")
         style.configure("TLabelframe.Label", background="#f7fafc", foreground="#0b3d5c", font=("Segoe UI", 10, "bold"))
+        style.configure("TNotebook", background="#e8eef4")
+        style.configure("TNotebook.Tab", font=("Segoe UI", 10, "bold"), padding=[12, 6])
 
     def _build_layout(self) -> None:
         root = ttk.Frame(self, padding=10)
@@ -151,7 +160,7 @@ class SmithChartApp(tk.Tk):
         right.columnconfigure(0, weight=1)
 
         self._build_controls(left)
-        self._build_chart(right)
+        self._build_right_tabs(right)
 
     def _build_controls(self, parent: ttk.Frame) -> None:
         ttk.Label(parent, text="负载与系统参数", style="Card.TLabel", font=("Segoe UI", 11, "bold")).pack(anchor="w")
@@ -216,7 +225,10 @@ class SmithChartApp(tk.Tk):
             side=tk.LEFT, expand=True, fill=tk.X, padx=1
         )
 
-        ttk.Button(parent, text="自动 L 节匹配", command=self.auto_match).pack(fill=tk.X, pady=(4, 8))
+        ttk.Button(parent, text="自动 L 节匹配", command=self.auto_match).pack(fill=tk.X, pady=(4, 4))
+        ttk.Button(parent, text="打开原理课堂", command=lambda: self.notebook.select(self.lesson_tab)).pack(
+            fill=tk.X, pady=(0, 8)
+        )
 
         metrics_box = ttk.LabelFrame(parent, text="计算结果", padding=8)
         metrics_box.pack(fill=tk.X, pady=4)
@@ -229,7 +241,7 @@ class SmithChartApp(tk.Tk):
         help_box.pack(fill=tk.BOTH, expand=True, pady=4)
         help = tk.Text(
             help_box,
-            height=14,
+            height=12,
             width=36,
             wrap=tk.WORD,
             font=("Segoe UI", 9),
@@ -249,8 +261,25 @@ class SmithChartApp(tk.Tk):
         entry.grid(row=row, column=1, sticky="ew", pady=2)
         parent.columnconfigure(1, weight=1)
 
+    def _build_right_tabs(self, parent: ttk.Frame) -> None:
+        self.notebook = ttk.Notebook(parent)
+        self.notebook.grid(row=0, column=0, sticky="nsew")
+
+        self.chart_tab = ttk.Frame(self.notebook)
+        self.circuit_tab = ttk.Frame(self.notebook)
+        self.lesson_tab = ttk.Frame(self.notebook)
+        self.notebook.add(self.chart_tab, text="史密斯圆图")
+        self.notebook.add(self.circuit_tab, text="匹配电路图")
+        self.notebook.add(self.lesson_tab, text="原理课堂")
+
+        self._build_chart(self.chart_tab)
+        self._build_circuit_tab(self.circuit_tab)
+        self._build_lesson_tab(self.lesson_tab)
+
     def _build_chart(self, parent: ttk.Frame) -> None:
-        self.fig = Figure(figsize=(7.2, 7.2), dpi=100, facecolor="#f4f7fb")
+        parent.rowconfigure(0, weight=1)
+        parent.columnconfigure(0, weight=1)
+        self.fig = Figure(figsize=(7.0, 6.6), dpi=100, facecolor="#f4f7fb")
         self.ax = self.fig.add_subplot(111)
         self.canvas = FigureCanvasTkAgg(self.fig, master=parent)
         self.canvas.get_tk_widget().grid(row=0, column=0, sticky="nsew")
@@ -260,9 +289,116 @@ class SmithChartApp(tk.Tk):
         self.canvas.mpl_connect("button_press_event", self.on_chart_click)
 
         self.solution_var = tk.StringVar(value="匹配方案将显示在这里。")
-        ttk.Label(parent, textvariable=self.solution_var, wraplength=760, justify=tk.LEFT).grid(
+        ttk.Label(parent, textvariable=self.solution_var, wraplength=820, justify=tk.LEFT).grid(
             row=2, column=0, sticky="ew", pady=(6, 0)
         )
+
+    def _build_circuit_tab(self, parent: ttk.Frame) -> None:
+        parent.rowconfigure(0, weight=1)
+        parent.columnconfigure(0, weight=1)
+
+        self.schematic_fig = Figure(figsize=(8.2, 4.2), dpi=100, facecolor="#f4f7fb")
+        self.schematic_ax = self.schematic_fig.add_subplot(111)
+        self.schematic_canvas = FigureCanvasTkAgg(self.schematic_fig, master=parent)
+        self.schematic_canvas.get_tk_widget().grid(row=0, column=0, sticky="nsew", padx=4, pady=4)
+
+        explain = ttk.LabelFrame(parent, text="电路与圆图的对应关系", padding=10)
+        explain.grid(row=1, column=0, sticky="ew", padx=4, pady=(0, 4))
+        self.circuit_explain_var = tk.StringVar(
+            value=(
+                "串联 L/C → 沿等电阻圆移动；并联 L/C → 沿等电导圆移动。"
+                "自动匹配或手动步进后，这里会显示当前网络。"
+            )
+        )
+        ttk.Label(explain, textvariable=self.circuit_explain_var, wraplength=900, justify=tk.LEFT).pack(anchor="w")
+
+        demos = ttk.LabelFrame(parent, text="常见拓扑示意", padding=8)
+        demos.grid(row=2, column=0, sticky="ew", padx=4, pady=(0, 6))
+        row = ttk.Frame(demos)
+        row.pack(fill=tk.X)
+        for title, elements, note in demo_topologies():
+            ttk.Button(
+                row,
+                text=title.split("：")[0],
+                command=lambda e=elements, t=title, n=note: self._show_demo_schematic(e, t, n),
+            ).pack(side=tk.LEFT, padx=3, pady=2)
+
+    def _build_lesson_tab(self, parent: ttk.Frame) -> None:
+        parent.columnconfigure(1, weight=1)
+        parent.rowconfigure(0, weight=1)
+
+        side = ttk.Frame(parent, style="Card.TFrame", padding=8)
+        side.grid(row=0, column=0, sticky="nsw", padx=(4, 8), pady=4)
+        ttk.Label(side, text="课程目录", style="Card.TLabel", font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(0, 6))
+
+        self.lesson_list = tk.Listbox(
+            side,
+            height=16,
+            width=28,
+            font=("Segoe UI", 10),
+            bg="#f8fafc",
+            fg="#0f172a",
+            activestyle="dotbox",
+            selectbackground="#0b3d5c",
+            selectforeground="#ffffff",
+        )
+        self.lesson_list.pack(fill=tk.BOTH, expand=True)
+        for lesson in LESSONS:
+            self.lesson_list.insert(tk.END, lesson.title)
+        self.lesson_list.bind("<<ListboxSelect>>", self._on_lesson_select)
+
+        nav = ttk.Frame(side, style="Card.TFrame")
+        nav.pack(fill=tk.X, pady=8)
+        ttk.Button(nav, text="上一课", command=self.prev_lesson).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=2)
+        ttk.Button(nav, text="下一课", command=self.next_lesson).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=2)
+        ttk.Button(side, text="演示本课", command=self.run_current_lesson_demo).pack(fill=tk.X, pady=2)
+        ttk.Button(side, text="显示本课问答", command=self.show_lesson_quiz).pack(fill=tk.X, pady=2)
+
+        content = ttk.Frame(parent, style="Card.TFrame", padding=10)
+        content.grid(row=0, column=1, sticky="nsew", padx=(0, 4), pady=4)
+        content.rowconfigure(2, weight=1)
+        content.columnconfigure(0, weight=1)
+
+        self.lesson_title_var = tk.StringVar(value="")
+        self.lesson_summary_var = tk.StringVar(value="")
+        ttk.Label(content, textvariable=self.lesson_title_var, style="Title.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(content, textvariable=self.lesson_summary_var, style="Card.TLabel").grid(
+            row=1, column=0, sticky="w", pady=(4, 8)
+        )
+
+        self.lesson_text = tk.Text(
+            content,
+            wrap=tk.WORD,
+            font=("Segoe UI", 11),
+            bg="#f8fafc",
+            fg="#1a2b3c",
+            relief=tk.FLAT,
+            padx=10,
+            pady=10,
+        )
+        self.lesson_text.grid(row=2, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(content, orient=tk.VERTICAL, command=self.lesson_text.yview)
+        scroll.grid(row=2, column=1, sticky="ns")
+        self.lesson_text.configure(yscrollcommand=scroll.set)
+
+        tip = ttk.Label(
+            content,
+            text="提示：点「演示本课」会自动设置负载、更新圆图轨迹，并切换到电路图页对照。",
+            style="Card.TLabel",
+        )
+        tip.grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
+
+    def _show_demo_schematic(self, elements, title: str, note: str) -> None:
+        draw_matching_schematic(
+            self.schematic_ax,
+            elements=elements,
+            load_label="示例 ZL",
+            title=title,
+            note=note,
+        )
+        self.schematic_canvas.draw_idle()
+        self.circuit_explain_var.set(note)
+        self.notebook.select(self.circuit_tab)
 
     def _draw_chart_base(self) -> None:
         ax = self.ax
@@ -274,26 +410,22 @@ class SmithChartApp(tk.Tk):
         ax.set_title("Smith Chart", fontsize=13, color="#0b3d5c", pad=10)
         ax.axis("off")
 
-        # Outer unit circle
         ax.add_patch(Circle((0, 0), 1.0, fill=False, ec="#1f3b57", lw=1.6))
         ax.axhline(0, color="#7a8ea3", lw=0.8)
         ax.axvline(0, color="#c5d0db", lw=0.5, ls=":")
 
-        # Resistance circles
         for r in DEFAULT_R_CIRCLES:
             gx, gy = resistance_circle(r)
             ax.plot(gx, gy, color="#4d6b88", lw=0.9 if r != 1 else 1.4, alpha=0.85)
             if r > 0:
                 ax.text(r / (r + 1) - 1 / (r + 1) + 0.02, 0.03, f"r={r:g}", fontsize=7, color="#35506b")
 
-        # Reactance arcs
         for x in DEFAULT_X_ARCS:
             for sign in (+1.0, -1.0):
                 gx, gy = reactance_arc(sign * x)
                 if len(gx) == 0:
                     continue
                 ax.plot(gx, gy, color="#6d8aa6", lw=0.8, alpha=0.75)
-            # labels near rim
             g = z_to_gamma(complex(1.0, x), 1.0)
             ax.text(g.real * 1.04, g.imag * 1.04, f"+j{x:g}", fontsize=7, color="#3d5b76", ha="center")
             g = z_to_gamma(complex(1.0, -x), 1.0)
@@ -323,13 +455,17 @@ class SmithChartApp(tk.Tk):
 
         if self.show_vswr.get() and m.gamma_mag > 1e-6:
             vx, vy = vswr_circle_gamma(m.vswr)
-            self.ax.plot(vx, vy, color="#d97706", lw=1.0, alpha=0.7, label=f"VSWR={m.vswr:.2f}")
+            self.ax.plot(vx, vy, color="#d97706", lw=1.0, alpha=0.7)
 
-        # Path history
+        # original load marker
+        g0 = z_to_gamma(self.load_zn, 1.0)
+        self.ax.plot(g0.real, g0.imag, "o", color="#64748b", ms=7, alpha=0.8)
+        self.ax.annotate("ZL", xy=(g0.real, g0.imag), xytext=(-14, 8), textcoords="offset points", fontsize=8, color="#475569")
+
         for seg in self.path_segments:
             self.ax.plot(seg.real, seg.imag, color="#059669", lw=2.0, alpha=0.85)
 
-        self.ax.plot(g.real, g.imag, "o", color="#dc2626", ms=9, zorder=5, label="负载 Γ")
+        self.ax.plot(g.real, g.imag, "o", color="#dc2626", ms=9, zorder=5)
         self.ax.annotate(
             f"z={m.zn.real:.2f}{m.zn.imag:+.2f}j",
             xy=(g.real, g.imag),
@@ -342,6 +478,7 @@ class SmithChartApp(tk.Tk):
 
         self.canvas.draw_idle()
         self._update_metrics(m)
+        self._update_schematic()
 
     def _update_metrics(self, m) -> None:
         zn = m.zn
@@ -358,6 +495,33 @@ class SmithChartApp(tk.Tk):
         )
         self.metrics_var.set(text)
 
+    def _update_schematic(self) -> None:
+        z0 = float(self.z0.get())
+        z_load = self.load_zn * z0
+        load_label = f"{z_load.real:.1f}{z_load.imag:+.1f}j Ω"
+        elements = steps_to_elements(self.match_steps, highlight_index=len(self.match_steps) - 1 if self.match_steps else None)
+        title = "当前匹配网络" if self.match_steps else "匹配网络电路图"
+        draw_matching_schematic(
+            self.schematic_ax,
+            elements=elements,
+            load_label=load_label,
+            title=title,
+            note=self.schematic_note,
+        )
+        self.schematic_canvas.draw_idle()
+
+        if not self.match_steps:
+            self.circuit_explain_var.set(
+                "当前还没有匹配元件。可在左侧串联/并联步进，或点「自动 L 节匹配」。"
+                "也可查看下方常见拓扑示意。"
+            )
+        else:
+            lines = ["当前网络元件（从源到负载）："]
+            for i, step in enumerate(self.match_steps, start=1):
+                lines.append(f"{i}. {step.description}")
+            lines.append(self.schematic_note)
+            self.circuit_explain_var.set("\n".join(lines))
+
     def update_from_inputs(self, reset_path: bool = False) -> None:
         try:
             z0 = float(self.z0.get())
@@ -373,12 +537,21 @@ class SmithChartApp(tk.Tk):
 
         self.current_zn = complex(r, x) / z0
         if reset_path:
+            self.load_zn = self.current_zn
             self.path_segments.clear()
+            self.match_steps.clear()
+            self.schematic_note = "已设置新负载。添加匹配元件后，电路图会同步更新。"
             self.solution_var.set("匹配方案将显示在这里。")
         self.redraw()
 
     def reset_path(self) -> None:
         self.path_segments.clear()
+        self.match_steps.clear()
+        self.current_zn = self.load_zn
+        z = self.current_zn * float(self.z0.get())
+        self.r_ohm.set(round(z.real, 4))
+        self.x_ohm.set(round(z.imag, 4))
+        self.schematic_note = "轨迹已清空，回到原始负载。"
         self.solution_var.set("轨迹已清空。可继续手动匹配或自动 L 节匹配。")
         self.redraw()
 
@@ -401,17 +574,34 @@ class SmithChartApp(tk.Tk):
         self.x_ohm.set(round(z.imag, 4))
         self.update_from_inputs(reset_path=True)
 
+    def _append_step_from_delta(self, kind_prefix: str, delta: float, zn_after: complex) -> None:
+        freq = float(self.freq_mhz.get()) * 1e6
+        z0 = float(self.z0.get())
+        if kind_prefix == "series":
+            sk, sv = lc_from_normalized_reactance(delta, freq, z0)
+            kind = f"series_{sk}"
+            desc = f"串联 {_fmt_public(sk, sv)}（Δx={delta:+.3f}）"
+        else:
+            sk, sv = lc_from_normalized_susceptance(delta, freq, z0)
+            kind = f"shunt_{sk}"
+            desc = f"并联 {_fmt_public(sk, sv)}（Δb={delta:+.3f}）"
+        if sk not in ("L", "C"):
+            return
+        self.match_steps.append(
+            MatchStep(kind=kind, value=sv, dx_or_db=delta, zn_after=zn_after, description=desc)
+        )
+
     def apply_series(self, dx: float) -> None:
         path = series_reactance_path(self.current_zn, dx)
         gammas = gamma_path_from_zn(path)
         self.path_segments.append(gammas)
         self.current_zn = path[-1]
+        self._append_step_from_delta("series", dx, self.current_zn)
         z = self.current_zn * float(self.z0.get())
         self.r_ohm.set(round(z.real, 4))
         self.x_ohm.set(round(z.imag, 4))
-        self.solution_var.set(
-            f"串联电抗：归一化 Δx = {dx:+.3f}。沿等电阻圆移动（r 不变）。"
-        )
+        self.schematic_note = "串联电抗：沿等电阻圆（r 不变）移动。"
+        self.solution_var.set(f"串联电抗：归一化 Δx = {dx:+.3f}。沿等电阻圆移动（r 不变）。")
         self.redraw()
 
     def apply_shunt(self, db: float) -> None:
@@ -419,38 +609,45 @@ class SmithChartApp(tk.Tk):
         gammas = gamma_path_from_zn(path)
         self.path_segments.append(gammas)
         self.current_zn = path[-1]
+        self._append_step_from_delta("shunt", db, self.current_zn)
         z = self.current_zn * float(self.z0.get())
         self.r_ohm.set(round(z.real, 4))
         self.x_ohm.set(round(z.imag, 4))
-        self.solution_var.set(
-            f"并联电纳：归一化 Δb = {db:+.3f}。沿等电导圆移动（g 不变）。"
-        )
+        self.schematic_note = "并联电纳：沿等电导圆（g 不变）移动。"
+        self.solution_var.set(f"并联电纳：归一化 Δb = {db:+.3f}。沿等电导圆移动（g 不变）。")
         self.redraw()
 
     def auto_match(self) -> None:
         try:
             z0 = float(self.z0.get())
             freq = float(self.freq_mhz.get()) * 1e6
+            # Use original load if we already moved; prefer current entry as design target load
             z = complex(float(self.r_ohm.get()), float(self.x_ohm.get()))
+            if self.match_steps:
+                z = self.load_zn * z0
             if freq <= 0:
                 raise ValueError("频率必须大于 0")
         except Exception as exc:  # noqa: BLE001
             messagebox.showerror("输入错误", str(exc))
             return
 
-        # Reset to the entered load before applying solution path
         self.current_zn = z / z0
+        self.load_zn = self.current_zn
         self.path_segments.clear()
+        self.match_steps.clear()
         sols = design_l_section(z, z0, freq)
+        self.match_solutions = sols
         if not sols:
+            self.schematic_note = "当前负载没有简单实数 L 节解。"
             self.solution_var.set(
                 "当前负载没有简单实数 L 节解（常见原因：归一化 r>1 且选用了仅适用于部分区域的拓扑）。"
                 "可先用串联/并联元件把点移到 r≤1 或 g≤1 区域再匹配。"
             )
+            self.r_ohm.set(round(z.real, 4))
+            self.x_ohm.set(round(z.imag, 4))
             self.redraw()
             return
 
-        # Apply the first solution visually
         sol = sols[0]
         zn = z / z0
         lines = [f"找到 {len(sols)} 套 L 节方案，已绘制第 1 套：{sol.topology}", sol.note]
@@ -462,8 +659,8 @@ class SmithChartApp(tk.Tk):
             self.path_segments.append(gamma_path_from_zn(path))
             zn = step.zn_after
             lines.append("• " + step.description)
+        self.match_steps = list(sol.steps)
 
-        # Also list alternate solutions briefly
         if len(sols) > 1:
             lines.append("其他方案：")
             for i, alt in enumerate(sols[1:], start=2):
@@ -474,8 +671,92 @@ class SmithChartApp(tk.Tk):
         z_final = zn * z0
         self.r_ohm.set(round(z_final.real, 4))
         self.x_ohm.set(round(z_final.imag, 4))
+        self.schematic_note = f"{sol.topology}。{sol.note}"
         self.solution_var.set("\n".join(lines))
         self.redraw()
+        self.notebook.select(self.circuit_tab)
+
+    # ---- lessons ----
+    def _on_lesson_select(self, _event=None) -> None:
+        selection = self.lesson_list.curselection()
+        if not selection:
+            return
+        self._show_lesson(int(selection[0]))
+
+    def _show_lesson(self, index: int) -> None:
+        index = max(0, min(index, len(LESSONS) - 1))
+        self.current_lesson_index = index
+        lesson = LESSONS[index]
+        self.lesson_list.selection_clear(0, tk.END)
+        self.lesson_list.selection_set(index)
+        self.lesson_list.see(index)
+        self.lesson_title_var.set(lesson.title)
+        self.lesson_summary_var.set(lesson.summary)
+        self.lesson_text.configure(state=tk.NORMAL)
+        self.lesson_text.delete("1.0", tk.END)
+        self.lesson_text.insert("1.0", lesson.body)
+        self.lesson_text.configure(state=tk.DISABLED)
+
+    def prev_lesson(self) -> None:
+        self._show_lesson(self.current_lesson_index - 1)
+
+    def next_lesson(self) -> None:
+        self._show_lesson(self.current_lesson_index + 1)
+
+    def show_lesson_quiz(self) -> None:
+        lesson = LESSONS[self.current_lesson_index]
+        if not lesson.quiz:
+            messagebox.showinfo("问答", "本课暂无问答题。")
+            return
+        lines = [lesson.title, ""]
+        for i, (q, a) in enumerate(lesson.quiz, start=1):
+            lines.append(f"Q{i}. {q}")
+            lines.append(f"A{i}. {a}")
+            lines.append("")
+        messagebox.showinfo("本课问答", "\n".join(lines))
+
+    def run_current_lesson_demo(self) -> None:
+        lesson = LESSONS[self.current_lesson_index]
+        demo = lesson.demo
+        if demo is None:
+            messagebox.showinfo("演示", "本课没有绑定演示。")
+            return
+        self._apply_lesson_demo(demo)
+        self.solution_var.set(f"课堂演示：{lesson.title}")
+        if demo.auto_match:
+            self.notebook.select(self.circuit_tab)
+        else:
+            self.notebook.select(self.chart_tab)
+
+    def _apply_lesson_demo(self, demo: LessonDemo) -> None:
+        self.z0.set(demo.z0)
+        self.freq_mhz.set(demo.freq_mhz)
+        self.show_admittance.set(demo.show_admittance)
+        self.show_vswr.set(demo.show_vswr)
+        self.r_ohm.set(demo.r_ohm)
+        self.x_ohm.set(demo.x_ohm)
+        self.update_from_inputs(reset_path=True)
+        self.schematic_note = demo.schematic_note or self.schematic_note
+
+        if demo.auto_match:
+            self.auto_match()
+            return
+        if demo.apply_series_dx is not None:
+            self.apply_series(demo.apply_series_dx)
+        if demo.apply_shunt_db is not None:
+            self.apply_shunt(demo.apply_shunt_db)
+
+
+def _fmt_public(kind: str, value: float) -> str:
+    if kind == "L":
+        if value >= 1e-6:
+            return f"{value * 1e6:.3f} µH"
+        return f"{value * 1e9:.3f} nH"
+    if kind == "C":
+        if value >= 1e-9:
+            return f"{value * 1e9:.3f} nF"
+        return f"{value * 1e12:.3f} pF"
+    return "—"
 
 
 def main() -> None:
