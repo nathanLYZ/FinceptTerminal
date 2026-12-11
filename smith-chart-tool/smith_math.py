@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -339,6 +339,158 @@ def vswr_circle_gamma(vswr: float, n: int = 256) -> Tuple[np.ndarray, np.ndarray
     mag = (vswr - 1.0) / (vswr + 1.0)
     t = np.linspace(0.0, 2.0 * np.pi, n)
     return mag * np.cos(t), mag * np.sin(t)
+
+
+def element_immittance(kind: str, value: float, freq_hz: float) -> complex:
+    """
+    Return series impedance or shunt admittance contribution at freq_hz.
+
+    kind: series_L / series_C / shunt_L / shunt_C
+    value: Henry or Farad
+    """
+    w = 2.0 * np.pi * float(freq_hz)
+    if w <= 0:
+        raise ValueError("frequency must be positive")
+    if kind == "series_L":
+        return complex(0.0, w * value)
+    if kind == "series_C":
+        return complex(0.0, -1.0 / (w * value))
+    if kind == "shunt_L":
+        return complex(0.0, -1.0 / (w * value))  # admittance
+    if kind == "shunt_C":
+        return complex(0.0, w * value)  # admittance
+    raise ValueError(f"unknown element kind: {kind}")
+
+
+def zin_after_matching(
+    z_load: ComplexLike,
+    steps: Sequence[MatchStep],
+    freq_hz: float,
+) -> complex:
+    """
+    Input impedance looking into the matching network from the source.
+
+    `steps` are in Smith-chart application order starting from the load
+    (first step is nearest the load).
+    """
+    z = complex(z_load)
+    for step in steps:
+        if step.kind.startswith("series_"):
+            z = z + element_immittance(step.kind, step.value, freq_hz)
+        elif step.kind.startswith("shunt_"):
+            y = y_from_z(z) + element_immittance(step.kind, step.value, freq_hz)
+            z = 1.0 / y if abs(y) > 1e-18 else complex(1e12, 0.0)
+        else:
+            raise ValueError(f"unknown step kind: {step.kind}")
+    return z
+
+
+@dataclass(frozen=True)
+class SweepResult:
+    freq_hz: np.ndarray
+    s11_db: np.ndarray
+    vswr: np.ndarray
+    gamma_mag: np.ndarray
+    zin: np.ndarray
+    f_center_hz: float
+    bw_rl10_hz: Optional[float]
+    bw_rl15_hz: Optional[float]
+    bw_vswr2_hz: Optional[float]
+
+
+def _contiguous_bandwidth(freq_hz: np.ndarray, mask: np.ndarray, f_center: float) -> Optional[float]:
+    if mask.size == 0 or not np.any(mask):
+        return None
+    # Find run that contains center frequency if possible
+    idx = np.where(mask)[0]
+    # split into contiguous segments
+    segments: List[Tuple[int, int]] = []
+    start = idx[0]
+    prev = idx[0]
+    for i in idx[1:]:
+        if i == prev + 1:
+            prev = i
+            continue
+        segments.append((start, prev))
+        start = i
+        prev = i
+    segments.append((start, prev))
+
+    chosen = None
+    for a, b in segments:
+        if freq_hz[a] <= f_center <= freq_hz[b]:
+            chosen = (a, b)
+            break
+    if chosen is None:
+        # pick segment nearest center
+        chosen = min(segments, key=lambda ab: abs(0.5 * (freq_hz[ab[0]] + freq_hz[ab[1]]) - f_center))
+    a, b = chosen
+    return float(freq_hz[b] - freq_hz[a])
+
+
+def sweep_matching_network(
+    z_load: ComplexLike,
+    steps: Sequence[MatchStep],
+    z0: float,
+    f_center_hz: float,
+    span_ratio: float = 0.5,
+    n_points: int = 401,
+) -> SweepResult:
+    """
+    Sweep S11 of a fixed L/C matching network around f_center.
+
+    Assumes ZL is frequency-independent (educational / first-order estimate).
+    span_ratio=0.5 means sweep ±50% around center.
+    """
+    if not steps:
+        raise ValueError("no matching steps to sweep")
+    if f_center_hz <= 0:
+        raise ValueError("center frequency must be positive")
+    f_min = f_center_hz * (1.0 - span_ratio)
+    f_max = f_center_hz * (1.0 + span_ratio)
+    f_min = max(f_min, f_center_hz * 0.05)
+    freqs = np.linspace(f_min, f_max, n_points)
+    zin = np.empty(n_points, dtype=complex)
+    gamma_mag = np.empty(n_points)
+    s11_db = np.empty(n_points)
+    vswr = np.empty(n_points)
+    for i, f in enumerate(freqs):
+        z_in = zin_after_matching(z_load, steps, float(f))
+        zin[i] = z_in
+        m = metrics_from_z(z_in, z0)
+        gamma_mag[i] = m.gamma_mag
+        # S11_dB = 20log10(|Γ|) = -ReturnLoss_dB
+        s11_db[i] = 20.0 * np.log10(max(m.gamma_mag, 1e-15))
+        vswr[i] = m.vswr
+    bw10 = _contiguous_bandwidth(freqs, s11_db <= -10.0, f_center_hz)
+    bw15 = _contiguous_bandwidth(freqs, s11_db <= -15.0, f_center_hz)
+    bw_v2 = _contiguous_bandwidth(freqs, vswr <= 2.0, f_center_hz)
+    return SweepResult(
+        freq_hz=freqs,
+        s11_db=s11_db,
+        vswr=vswr,
+        gamma_mag=gamma_mag,
+        zin=zin,
+        f_center_hz=float(f_center_hz),
+        bw_rl10_hz=bw10,
+        bw_rl15_hz=bw15,
+        bw_vswr2_hz=bw_v2,
+    )
+
+
+def format_bandwidth_summary(sweep: SweepResult) -> str:
+    def mhz(x: Optional[float]) -> str:
+        if x is None:
+            return "—"
+        return f"{x / 1e6:.3f} MHz"
+
+    return (
+        f"中心频率 {sweep.f_center_hz/1e6:.3f} MHz\n"
+        f"S11≤−10 dB 带宽：{mhz(sweep.bw_rl10_hz)}\n"
+        f"S11≤−15 dB 带宽：{mhz(sweep.bw_rl15_hz)}\n"
+        f"VSWR≤2 带宽：{mhz(sweep.bw_vswr2_hz)}\n"
+        "说明：默认假设 ZL 不随频率变化，适合课堂/初估；真实天线等负载需导入 Z(f)。"
+    )
 
 
 DEFAULT_R_CIRCLES: Tuple[float, ...] = (0.0, 0.2, 0.5, 1.0, 2.0, 5.0)

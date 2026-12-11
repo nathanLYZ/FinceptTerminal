@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 from typing import List, Optional
 
 import matplotlib
@@ -16,7 +18,7 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolb
 from matplotlib.figure import Figure
 from matplotlib.patches import Circle
 
-from lessons import LESSONS, Lesson, LessonDemo
+from lessons import LESSONS, LessonDemo
 from schematic import demo_topologies, draw_matching_schematic, steps_to_elements
 from smith_math import (
     DEFAULT_R_CIRCLES,
@@ -25,6 +27,7 @@ from smith_math import (
     MatchStep,
     conductance_circle,
     design_l_section,
+    format_bandwidth_summary,
     gamma_path_from_zn,
     gamma_to_z,
     lc_from_normalized_reactance,
@@ -35,8 +38,18 @@ from smith_math import (
     series_reactance_path,
     shunt_susceptance_path,
     susceptance_arc,
+    sweep_matching_network,
     vswr_circle_gamma,
+    zin_after_matching,
     z_to_gamma,
+)
+from workspace import (
+    build_session,
+    clipboard_summary,
+    load_session,
+    markdown_report,
+    match_steps_from_json,
+    save_session,
 )
 
 
@@ -71,6 +84,7 @@ HELP_TEXT = """史密斯圆图 · 射频阻抗匹配学习要点
 
 建议先打开「原理课堂」按第 1–6 课学习，
 再回到圆图页动手匹配，并在「匹配电路图」核对网络。
+同事协作：保存 .smith.json 会话、导出报告、复制摘要、查看 S11 带宽。
 """
 
 
@@ -90,6 +104,9 @@ class SmithChartApp(tk.Tk):
 
         self.series_x = tk.DoubleVar(value=0.5)
         self.shunt_b = tk.DoubleVar(value=0.5)
+        self.session_title = tk.StringVar(value="匹配方案草稿")
+        self.session_author = tk.StringVar(value="")
+        self.sweep_span = tk.DoubleVar(value=0.5)
 
         self.current_zn = complex(0.5, 0.8)
         self.load_zn = complex(0.5, 0.8)
@@ -98,6 +115,8 @@ class SmithChartApp(tk.Tk):
         self.match_solutions: List[LSectionSolution] = []
         self.schematic_note = "源 — 匹配网络 — 负载。添加元件或自动匹配后这里会更新。"
         self.current_lesson_index = 0
+        self.last_sweep = None
+        self._notes_widget: Optional[tk.Text] = None
 
         self._build_style()
         self._build_layout()
@@ -227,7 +246,32 @@ class SmithChartApp(tk.Tk):
 
         ttk.Button(parent, text="自动 L 节匹配", command=self.auto_match).pack(fill=tk.X, pady=(4, 4))
         ttk.Button(parent, text="打开原理课堂", command=lambda: self.notebook.select(self.lesson_tab)).pack(
-            fill=tk.X, pady=(0, 8)
+            fill=tk.X, pady=(0, 4)
+        )
+        ttk.Button(parent, text="分析 S11 带宽", command=self.run_bandwidth_sweep).pack(fill=tk.X, pady=(0, 8))
+
+        collab = ttk.LabelFrame(parent, text="同事协作", padding=8)
+        collab.pack(fill=tk.X, pady=4)
+        self._add_entry(collab, "方案标题", self.session_title, 0)
+        self._add_entry(collab, "作者", self.session_author, 1)
+        ttk.Label(collab, text="备注", style="Card.TLabel").grid(row=2, column=0, sticky="nw", pady=2)
+        self._notes_widget = tk.Text(collab, height=3, width=18, font=("Segoe UI", 9), wrap=tk.WORD)
+        self._notes_widget.grid(row=2, column=1, sticky="ew", pady=2)
+        row_c = ttk.Frame(collab, style="Card.TFrame")
+        row_c.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        ttk.Button(row_c, text="保存会话", command=self.save_session_dialog).pack(
+            side=tk.LEFT, expand=True, fill=tk.X, padx=1
+        )
+        ttk.Button(row_c, text="打开会话", command=self.load_session_dialog).pack(
+            side=tk.LEFT, expand=True, fill=tk.X, padx=1
+        )
+        row_c2 = ttk.Frame(collab, style="Card.TFrame")
+        row_c2.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(2, 0))
+        ttk.Button(row_c2, text="导出报告", command=self.export_report_dialog).pack(
+            side=tk.LEFT, expand=True, fill=tk.X, padx=1
+        )
+        ttk.Button(row_c2, text="复制摘要", command=self.copy_summary).pack(
+            side=tk.LEFT, expand=True, fill=tk.X, padx=1
         )
 
         metrics_box = ttk.LabelFrame(parent, text="计算结果", padding=8)
@@ -267,13 +311,16 @@ class SmithChartApp(tk.Tk):
 
         self.chart_tab = ttk.Frame(self.notebook)
         self.circuit_tab = ttk.Frame(self.notebook)
+        self.sweep_tab = ttk.Frame(self.notebook)
         self.lesson_tab = ttk.Frame(self.notebook)
         self.notebook.add(self.chart_tab, text="史密斯圆图")
         self.notebook.add(self.circuit_tab, text="匹配电路图")
+        self.notebook.add(self.sweep_tab, text="S11 带宽")
         self.notebook.add(self.lesson_tab, text="原理课堂")
 
         self._build_chart(self.chart_tab)
         self._build_circuit_tab(self.circuit_tab)
+        self._build_sweep_tab(self.sweep_tab)
         self._build_lesson_tab(self.lesson_tab)
 
     def _build_chart(self, parent: ttk.Frame) -> None:
@@ -322,6 +369,39 @@ class SmithChartApp(tk.Tk):
                 text=title.split("：")[0],
                 command=lambda e=elements, t=title, n=note: self._show_demo_schematic(e, t, n),
             ).pack(side=tk.LEFT, padx=3, pady=2)
+
+    def _build_sweep_tab(self, parent: ttk.Frame) -> None:
+        parent.rowconfigure(1, weight=1)
+        parent.columnconfigure(0, weight=1)
+
+        controls = ttk.Frame(parent, padding=6)
+        controls.grid(row=0, column=0, sticky="ew")
+        ttk.Label(controls, text="扫频半宽比例（0.5 = ±50%）").pack(side=tk.LEFT)
+        ttk.Entry(controls, textvariable=self.sweep_span, width=8).pack(side=tk.LEFT, padx=6)
+        ttk.Button(controls, text="重新扫频", command=self.run_bandwidth_sweep).pack(side=tk.LEFT, padx=4)
+        ttk.Label(
+            controls,
+            text="用于评估 L 节窄带程度，方便和同事讨论带宽裕量",
+        ).pack(side=tk.LEFT, padx=8)
+
+        self.sweep_fig = Figure(figsize=(8.0, 4.8), dpi=100, facecolor="#f4f7fb")
+        self.sweep_ax = self.sweep_fig.add_subplot(111)
+        self.sweep_canvas = FigureCanvasTkAgg(self.sweep_fig, master=parent)
+        self.sweep_canvas.get_tk_widget().grid(row=1, column=0, sticky="nsew", padx=4, pady=4)
+        self._draw_empty_sweep("先完成匹配网络，再点「分析 S11 带宽」。")
+
+        self.sweep_summary_var = tk.StringVar(value="尚无扫频结果。")
+        ttk.Label(parent, textvariable=self.sweep_summary_var, wraplength=900, justify=tk.LEFT).grid(
+            row=2, column=0, sticky="ew", padx=8, pady=(0, 8)
+        )
+
+    def _draw_empty_sweep(self, message: str) -> None:
+        self.sweep_ax.clear()
+        self.sweep_ax.set_facecolor("#fbfcfe")
+        self.sweep_ax.text(0.5, 0.5, message, ha="center", va="center", transform=self.sweep_ax.transAxes, color="#64748b")
+        self.sweep_ax.set_xticks([])
+        self.sweep_ax.set_yticks([])
+        self.sweep_canvas.draw_idle()
 
     def _build_lesson_tab(self, parent: ttk.Frame) -> None:
         parent.columnconfigure(1, weight=1)
@@ -516,9 +596,12 @@ class SmithChartApp(tk.Tk):
                 "也可查看下方常见拓扑示意。"
             )
         else:
-            lines = ["当前网络元件（从源到负载）："]
+            lines = [
+                "圆图操作顺序（从负载侧施加）：",
+            ]
             for i, step in enumerate(self.match_steps, start=1):
                 lines.append(f"{i}. {step.description}")
+            lines.append("电路图按源→负载方向绘制（与上表顺序相反）。")
             lines.append(self.schematic_note)
             self.circuit_explain_var.set("\n".join(lines))
 
@@ -675,6 +758,229 @@ class SmithChartApp(tk.Tk):
         self.solution_var.set("\n".join(lines))
         self.redraw()
         self.notebook.select(self.circuit_tab)
+
+    # ---- collaboration / export / sweep ----
+    def _notes_text(self) -> str:
+        if self._notes_widget is None:
+            return ""
+        return self._notes_widget.get("1.0", tk.END).strip()
+
+    def _set_notes_text(self, text: str) -> None:
+        if self._notes_widget is None:
+            return
+        self._notes_widget.delete("1.0", tk.END)
+        self._notes_widget.insert("1.0", text)
+
+    def _load_complex(self) -> tuple[complex, float, float]:
+        z0 = float(self.z0.get())
+        z_load = self.load_zn * z0
+        freq_mhz = float(self.freq_mhz.get())
+        return z_load, z0, freq_mhz
+
+    def _replay_steps_on_chart(self) -> None:
+        """Rebuild path/current point from load_zn + match_steps."""
+        z0 = float(self.z0.get())
+        zn = self.load_zn
+        self.path_segments.clear()
+        for step in self.match_steps:
+            if step.kind.startswith("series_"):
+                path = series_reactance_path(zn, step.dx_or_db)
+            else:
+                path = shunt_susceptance_path(zn, step.dx_or_db)
+            self.path_segments.append(gamma_path_from_zn(path))
+            zn = path[-1]
+        self.current_zn = zn
+        z = zn * z0
+        self.r_ohm.set(round(z.real, 4))
+        self.x_ohm.set(round(z.imag, 4))
+
+    def save_session_dialog(self) -> None:
+        z_load, z0, freq_mhz = self._load_complex()
+        path = filedialog.asksaveasfilename(
+            title="保存匹配会话",
+            defaultextension=".smith.json",
+            filetypes=[("Smith session", "*.smith.json"), ("JSON", "*.json"), ("All", "*.*")],
+            initialfile=f"{self.session_title.get() or 'match'}.smith.json",
+        )
+        if not path:
+            return
+        session = build_session(
+            title=self.session_title.get(),
+            author=self.session_author.get(),
+            notes=self._notes_text(),
+            z0=z0,
+            freq_mhz=freq_mhz,
+            load_r=z_load.real,
+            load_x=z_load.imag,
+            show_admittance=self.show_admittance.get(),
+            show_vswr=self.show_vswr.get(),
+            steps=self.match_steps,
+        )
+        save_session(path, session)
+        messagebox.showinfo("已保存", f"会话已保存，可直接发给同事：\n{path}")
+
+    def load_session_dialog(self) -> None:
+        path = filedialog.askopenfilename(
+            title="打开匹配会话",
+            filetypes=[("Smith session", "*.smith.json"), ("JSON", "*.json"), ("All", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            data = load_session(path)
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror("打开失败", str(exc))
+            return
+
+        self.session_title.set(str(data.get("title", "匹配方案")))
+        self.session_author.set(str(data.get("author", "")))
+        self._set_notes_text(str(data.get("notes", "")))
+        self.z0.set(float(data["z0"]))
+        self.freq_mhz.set(float(data["freq_mhz"]))
+        self.show_admittance.set(bool(data.get("show_admittance", False)))
+        self.show_vswr.set(bool(data.get("show_vswr", True)))
+        self.r_ohm.set(float(data["load_r"]))
+        self.x_ohm.set(float(data["load_x"]))
+        self.update_from_inputs(reset_path=True)
+        self.match_steps = match_steps_from_json(data.get("steps", []))
+        self._replay_steps_on_chart()
+        self.schematic_note = f"已从会话加载：{Path(path).name}"
+        self.solution_var.set(f"已打开会话：{Path(path).name}")
+        self.redraw()
+        if self.match_steps:
+            self.notebook.select(self.circuit_tab)
+
+    def copy_summary(self) -> None:
+        z_load, z0, freq_mhz = self._load_complex()
+        text = clipboard_summary(
+            title=self.session_title.get(),
+            z0=z0,
+            freq_mhz=freq_mhz,
+            load_r=z_load.real,
+            load_x=z_load.imag,
+            steps=self.match_steps,
+            metrics=metrics_from_z(z_load, z0),
+        )
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.update()
+        messagebox.showinfo("已复制", "方案摘要已复制到剪贴板，可粘贴到聊天/邮件。")
+
+    def export_report_dialog(self) -> None:
+        z_load, z0, freq_mhz = self._load_complex()
+        directory = filedialog.askdirectory(title="选择报告导出目录")
+        if not directory:
+            return
+        out_dir = Path(directory)
+        stem = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in (self.session_title.get() or "report"))
+        chart_name = f"{stem}_smith_chart.png"
+        schematic_name = f"{stem}_schematic.png"
+        sweep_name = f"{stem}_s11.png"
+        md_name = f"{stem}_report.md"
+        json_name = f"{stem}.smith.json"
+
+        self.fig.savefig(out_dir / chart_name, bbox_inches="tight", facecolor=self.fig.get_facecolor())
+        self.schematic_fig.savefig(
+            out_dir / schematic_name, bbox_inches="tight", facecolor=self.schematic_fig.get_facecolor()
+        )
+
+        sweep_summary = ""
+        sweep_image = ""
+        if self.match_steps:
+            try:
+                self.run_bandwidth_sweep(silent=True)
+                self.sweep_fig.savefig(
+                    out_dir / sweep_name, bbox_inches="tight", facecolor=self.sweep_fig.get_facecolor()
+                )
+                sweep_image = sweep_name
+                if self.last_sweep is not None:
+                    sweep_summary = format_bandwidth_summary(self.last_sweep)
+            except Exception:  # noqa: BLE001
+                sweep_image = ""
+
+        metrics_load = metrics_from_z(z_load, z0)
+        metrics_matched = None
+        if self.match_steps:
+            z_in = zin_after_matching(z_load, self.match_steps, freq_mhz * 1e6)
+            metrics_matched = metrics_from_z(z_in, z0)
+
+        report = markdown_report(
+            title=self.session_title.get(),
+            author=self.session_author.get(),
+            notes=self._notes_text(),
+            z0=z0,
+            freq_mhz=freq_mhz,
+            load_r=z_load.real,
+            load_x=z_load.imag,
+            steps=self.match_steps,
+            metrics_load=metrics_load,
+            metrics_matched=metrics_matched,
+            sweep_summary=sweep_summary,
+            chart_image=chart_name,
+            schematic_image=schematic_name,
+            sweep_image=sweep_image,
+        )
+        (out_dir / md_name).write_text(report, encoding="utf-8")
+        session = build_session(
+            title=self.session_title.get(),
+            author=self.session_author.get(),
+            notes=self._notes_text(),
+            z0=z0,
+            freq_mhz=freq_mhz,
+            load_r=z_load.real,
+            load_x=z_load.imag,
+            show_admittance=self.show_admittance.get(),
+            show_vswr=self.show_vswr.get(),
+            steps=self.match_steps,
+        )
+        save_session(out_dir / json_name, session)
+        messagebox.showinfo(
+            "导出完成",
+            f"已导出到：\n{out_dir}\n\n包含：\n- {md_name}\n- {json_name}\n- 圆图/电路图"
+            + (f"/S11 图" if sweep_image else ""),
+        )
+
+    def run_bandwidth_sweep(self, silent: bool = False) -> None:
+        if not self.match_steps:
+            if not silent:
+                messagebox.showwarning("无法扫频", "请先添加匹配元件或执行自动 L 节匹配。")
+            return
+        try:
+            z_load, z0, freq_mhz = self._load_complex()
+            span = float(self.sweep_span.get())
+            if not (0.05 <= span <= 0.95):
+                raise ValueError("扫频半宽比例建议在 0.05 ~ 0.95")
+            sweep = sweep_matching_network(
+                z_load,
+                self.match_steps,
+                z0,
+                freq_mhz * 1e6,
+                span_ratio=span,
+            )
+        except Exception as exc:  # noqa: BLE001
+            if not silent:
+                messagebox.showerror("扫频失败", str(exc))
+            return
+
+        self.last_sweep = sweep
+        self.sweep_ax.clear()
+        self.sweep_ax.set_facecolor("#fbfcfe")
+        f_mhz = sweep.freq_hz / 1e6
+        self.sweep_ax.plot(f_mhz, sweep.s11_db, color="#0f766e", lw=2.0, label="S11")
+        self.sweep_ax.axhline(-10, color="#d97706", ls="--", lw=1.0, label="-10 dB")
+        self.sweep_ax.axhline(-15, color="#dc2626", ls=":", lw=1.0, label="-15 dB")
+        self.sweep_ax.axvline(sweep.f_center_hz / 1e6, color="#64748b", ls="--", lw=1.0)
+        self.sweep_ax.set_xlabel("频率 (MHz)")
+        self.sweep_ax.set_ylabel("S11 (dB)")
+        self.sweep_ax.set_title("匹配网络 S11 扫频（ZL 视为与频率无关）")
+        self.sweep_ax.grid(True, alpha=0.3)
+        self.sweep_ax.legend(loc="best", fontsize=8)
+        self.sweep_fig.tight_layout()
+        self.sweep_canvas.draw_idle()
+        summary = format_bandwidth_summary(sweep)
+        self.sweep_summary_var.set(summary)
+        if not silent:
+            self.notebook.select(self.sweep_tab)
 
     # ---- lessons ----
     def _on_lesson_select(self, _event=None) -> None:

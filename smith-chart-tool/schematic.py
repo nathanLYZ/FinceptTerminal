@@ -21,9 +21,30 @@ class SchematicElement:
     highlight: bool = False
 
 
-def steps_to_elements(steps: Sequence[MatchStep], highlight_index: Optional[int] = None) -> List[SchematicElement]:
+def steps_to_elements(
+    steps: Sequence[MatchStep],
+    highlight_index: Optional[int] = None,
+    *,
+    source_to_load: bool = True,
+) -> List[SchematicElement]:
+    """
+    Convert match steps to schematic elements.
+
+    Match steps are stored in Smith-chart application order (from the load).
+    When source_to_load=True (default), reverse them for a source→load drawing.
+    """
+    ordered = list(reversed(steps)) if source_to_load else list(steps)
+    # Map highlight from application-order index into drawing order
+    highlight_draw = None
+    if highlight_index is not None and steps:
+        app_index = highlight_index if highlight_index >= 0 else len(steps) + highlight_index
+        if source_to_load:
+            highlight_draw = len(steps) - 1 - app_index
+        else:
+            highlight_draw = app_index
+
     elements: List[SchematicElement] = []
-    for i, step in enumerate(steps):
+    for i, step in enumerate(ordered):
         placement, kind = step.kind.split("_", 1)
         value_kind = "L" if kind == "L" else "C"
         label = format_lc(value_kind, step.value)
@@ -32,7 +53,7 @@ def steps_to_elements(steps: Sequence[MatchStep], highlight_index: Optional[int]
                 placement=placement,
                 kind=value_kind,
                 label=label,
-                highlight=highlight_index is not None and i == highlight_index,
+                highlight=highlight_draw is not None and i == highlight_draw,
             )
         )
     return elements

@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import unittest
 
+import numpy as np
+
 from lessons import LESSONS
 from schematic import demo_topologies, steps_to_elements
 from smith_math import (
     design_l_section,
     gamma_to_z,
     metrics_from_z,
+    sweep_matching_network,
+    zin_after_matching,
     z_to_gamma,
 )
+from workspace import build_session, load_session, match_steps_from_json, save_session
 
 
 class SmithMathTests(unittest.TestCase):
@@ -54,6 +59,45 @@ class SmithMathTests(unittest.TestCase):
         sols = design_l_section(25 + 40j, 50.0, 100e6)
         elements = steps_to_elements(sols[0].steps)
         self.assertEqual(len(elements), len(sols[0].steps))
+
+    def test_matching_sweep_near_center(self) -> None:
+        z0 = 50.0
+        freq = 100e6
+        z = 25 + 40j
+        sols = design_l_section(z, z0, freq)
+        steps = sols[0].steps
+        zin = zin_after_matching(z, steps, freq)
+        m = metrics_from_z(zin, z0)
+        self.assertLess(m.gamma_mag, 0.05)
+        sweep = sweep_matching_network(z, steps, z0, freq, span_ratio=0.4)
+        center_idx = int(np.argmin(np.abs(sweep.freq_hz - freq)))
+        self.assertLess(sweep.s11_db[center_idx], -20.0)
+        self.assertIsNotNone(sweep.bw_vswr2_hz)
+
+    def test_session_roundtrip(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        sols = design_l_section(25 + 40j, 50.0, 100e6)
+        session = build_session(
+            title="demo",
+            author="tester",
+            notes="unit test",
+            z0=50.0,
+            freq_mhz=100.0,
+            load_r=25.0,
+            load_x=40.0,
+            show_admittance=False,
+            show_vswr=True,
+            steps=sols[0].steps,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "demo.smith.json"
+            save_session(path, session)
+            loaded = load_session(path)
+            steps = match_steps_from_json(loaded["steps"])
+            self.assertEqual(len(steps), len(sols[0].steps))
+            self.assertEqual(loaded["title"], "demo")
 
 
 if __name__ == "__main__":
